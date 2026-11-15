@@ -109,6 +109,13 @@ class ListNode {
     enum class State { NOT_LOADED, LOADING, LOADED, CACHED };
 
  protected:
+    // Called with the node locked and unpinned. Failure retains the node and
+    // its resource charge; success is immediately followed by unload().
+    virtual bool
+    try_release() noexcept {
+        return true;
+    }
+
     // called by DList during eviction. must be called under the lock of mtx_.
     // Made virtual for mock testing.
     virtual void

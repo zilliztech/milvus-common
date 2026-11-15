@@ -52,10 +52,16 @@ class CellAccessor;
  * Pin and warmup tasks retain the slot and own their ID arguments before starting.
  * The caller keeps the borrowed OpContext and DList alive until completion.
  * Returned accessors retain the slot and prevent eviction of their pinned cells.
+ * CellT may provide bool TryRelease() noexcept for fallible reclamation. False
+ * retains the cell and its charge; true permits destruction. The hook must be
+ * retryable after failure and make subsequent destruction safe after success.
+ * Final slot destruction still relies on CellT's destructor to clean up.
  */
 template <typename CellT>
 class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  public:
+    static constexpr bool supports_fallible_release = true;
+
     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,
                   "CellT must have a CellByteSize() method that returns a ResourceUsage "
@@ -727,6 +733,16 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
 
      protected:
+        bool
+        try_release() noexcept override {
+            if constexpr (requires(CellT& cell) { cell.TryRelease(); }) {
+                static_assert(std::is_same_v<decltype(std::declval<CellT&>().TryRelease()), bool>);
+                static_assert(noexcept(std::declval<CellT&>().TryRelease()));
+                return !cell_ || cell_->TryRelease();
+            }
+            return true;
+        }
+
         void
         clear_data() {
             if (cell_) {

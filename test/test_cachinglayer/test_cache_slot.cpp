@@ -57,6 +57,12 @@ struct TestCell {
     int data;
     cid_t cid;
     ResourceUsage size;
+    bool release_allowed = true;
+
+    bool
+    TryRelease() noexcept {
+        return release_allowed;
+    }
 
     TestCell(int d, cid_t id, ResourceUsage s) : data(d), cid(id), size(s) {
     }
@@ -3497,4 +3503,81 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
         auto accessor = cache_slot->PinOneCellDirect(nullptr, uid);
         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
     }
+}
+
+class CacheSlotReleaseTest : public ::testing::Test {
+ protected:
+    void
+    SetUp() override {
+        const ResourceUsage capacity{100, 0};
+        dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 40}, {1, 40}},
+                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
+                                                           "release_failure", StorageType::MEMORY);
+        slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                     std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+        auto first = slot->PinOneCellDirect(nullptr, 0);
+        cells[0] = first->get_cell_of(0);
+        first.reset();
+        auto second = slot->PinOneCellDirect(nullptr, 1);
+        cells[1] = second->get_cell_of(1);
+    }
+    bool
+    Reserve(int64_t bytes) {
+        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({bytes, 0}, std::chrono::milliseconds(0)));
+    }
+    std::shared_ptr<DList> dlist;
+    std::shared_ptr<CacheSlot<TestCell>> slot;
+    TestCell* cells[2];
+};
+
+TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
+    cells[0]->release_allowed = false;
+    ASSERT_FALSE(slot->ManualEvict(0));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
+    auto pin = slot->PinOneCellDirect(nullptr, 0);
+    EXPECT_EQ(pin->get_cell_of(0), cells[0]);
+    cells[0]->release_allowed = true;
+    pin.reset();
+    EXPECT_TRUE(slot->ManualEvict(0));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+}
+
+TEST_F(CacheSlotReleaseTest, AutomaticFailureCannotAdmitUnreclaimedBytes) {
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    EXPECT_FALSE(Reserve(80));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CacheSlotReleaseTest, PartialReclamationStillChecksAdmissionLimit) {
+    cells[0]->release_allowed = false;
+    ASSERT_FALSE(Reserve(90));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+    cells[0]->release_allowed = true;
+    ASSERT_TRUE(Reserve(90));
+    dlist->ReleaseLoadingResource({90, 0});
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
+    cells[0]->release_allowed = false;
+    ASSERT_TRUE(Reserve(50));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
+    dlist->ReleaseLoadingResource({50, 0});
+}
+
+TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
+    cells[0]->release_allowed = false;
+    dlist->UpdateLowWatermark({0, 0});
+    dlist->UpdateHighWatermark({0, 0});
+    ASSERT_FALSE(dlist->UpdateMaxLimit({30, 0}));
+    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    cells[0]->release_allowed = true;
+    EXPECT_TRUE(dlist->UpdateMaxLimit({30, 0}));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
 }

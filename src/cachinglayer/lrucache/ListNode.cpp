@@ -62,11 +62,7 @@ bool
 ListNode::manual_evict() {
     std::unique_lock<std::shared_mutex> lock(mtx_);
     switch (state_) {
-        case State::CACHED: {
-            // even if pin_count_ > 0, removeItem is still ok since it can be readded to dlist_ when pin_count_ == 0.
-            dlist_->removeItem(this, loaded_size_);
-            // fall through
-        }
+        case State::CACHED:
         case State::LOADED: {
             if (pin_count_.load() > 0) {
                 LOG_ERROR(
@@ -75,6 +71,12 @@ ListNode::manual_evict() {
                     "aborting eviction.",
                     key());
                 return false;
+            }
+            if (!try_release()) {
+                return false;
+            }
+            if (state_ == State::CACHED) {
+                dlist_->removeItem(this, loaded_size_);
             }
             auto saved_loaded_size = loaded_size_;
             unload();
