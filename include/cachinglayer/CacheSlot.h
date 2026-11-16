@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <exception>
 #include <flat_hash_map/flat_hash_map.hpp>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -61,6 +62,32 @@ template <typename CellT>
 class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  public:
     static constexpr bool supports_fallible_release = true;
+
+    /** @brief Slot, per-cell objects and requested pointer storage, in bytes.
+     * This excludes payloads, translator-owned memory, allocator/control-block
+     * overhead, metrics and in-flight load/pin state. No resources are charged.
+     * The estimate assumes vector capacity equals num_cells; MetadataBytes()
+     * reports the actual pointer capacity after construction. Overflow saturates.
+     */
+    static uint64_t
+    EstimateMetadataBytes(uint64_t num_cells) noexcept {
+        constexpr uint64_t per_cell = sizeof(CacheCell) + sizeof(std::unique_ptr<CacheCell>);
+        constexpr auto maximum = std::numeric_limits<uint64_t>::max();
+        if (num_cells > (maximum - sizeof(CacheSlot)) / per_cell) {
+            return maximum;
+        }
+        return sizeof(CacheSlot) + num_cells * per_cell;
+    }
+
+    /** @brief Owned slot/cell storage, independent of loaded payload or pins.
+     * Same exclusions as EstimateMetadataBytes(). Immutable after construction;
+     * callers may include it in their owning object's charge without a lock.
+     */
+    uint64_t
+    MetadataBytes() const noexcept {
+        return sizeof(CacheSlot) + uint64_t{cells_.size()} * sizeof(CacheCell) +
+               uint64_t{cells_.capacity()} * sizeof(std::unique_ptr<CacheCell>);
+    }
 
     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,

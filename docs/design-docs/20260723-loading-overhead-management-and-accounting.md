@@ -205,6 +205,22 @@ All estimates must be non-negative and conservative from successful reservation 
 
 When migrating from the old pair, move temporary allocations to private overhead unless their entire lifetime is covered by the configured runtime limiter. For example, a complete bitmap sidecar retained while constructing the index is private; download scratch held only under a global admission lease can be shared. Changing this common interface does not classify downstream Milvus allocations automatically.
 
+### Slot metadata owned outside loaded cells
+
+`CacheSlot<CellT>::EstimateMetadataBytes(num_cells)` reports the slot object,
+per-cell management objects and requested pointer-array storage before construction.
+It performs no allocation or registration and saturates at `UINT64_MAX` on overflow.
+`slot.MetadataBytes()` reports the same storage using the actual pointer capacity;
+it is immutable after construction and needs no lock, even while payloads load or evict.
+Neither function includes payloads, translator-owned memory, allocator/shared-pointer
+overhead, separately allocated metrics or in-flight load/pin state.
+
+These functions do not charge resources themselves. An owner such as an index engine
+can include this storage in its own metadata accounting, separately from component
+pages charged by the inner slots. Owners must charge shared slots only once and retain
+that charge for as long as any lease can keep the slots alive. This does not change
+the existing resident/private/shared loading-reservation contract.
+
 ### 4.2 Group Creation
 
 A Group is explicitly created by the Policy owner through Manager/DList before any CacheSlot registers membership:

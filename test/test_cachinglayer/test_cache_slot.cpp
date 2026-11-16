@@ -11,6 +11,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -483,6 +484,34 @@ class CacheSlotTest : public ::testing::Test {
         dlist_.reset();
     }
 };
+
+TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
+    using Slot = CacheSlot<TestCell>;
+    const auto metadata = cache_slot_->MetadataBytes();
+    EXPECT_GE(metadata, Slot::EstimateMetadataBytes(NUM_UNIQUE_CIDS));
+    EXPECT_GT(metadata, sizeof(Slot) + NUM_UNIQUE_CIDS * sizeof(ListNode));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    {
+        auto pins = cache_slot_->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
+        EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
+    }
+    EXPECT_TRUE(cache_slot_->ManualEvictAll());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
+}
+
+TEST_F(CacheSlotTest, MetadataEstimateSupportsEmptyLargeAndOverflowCounts) {
+    using Slot = CacheSlot<TestCell>;
+    EXPECT_EQ(Slot::EstimateMetadataBytes(0), sizeof(Slot));
+    EXPECT_GT(Slot::EstimateMetadataBytes(8192), sizeof(Slot) + 8192 * sizeof(ListNode));
+    EXPECT_EQ(Slot::EstimateMetadataBytes(std::numeric_limits<uint64_t>::max()), std::numeric_limits<uint64_t>::max());
+    auto empty = std::make_shared<Slot>(
+        std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{},
+                                         std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
+        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+    EXPECT_EQ(empty->MetadataBytes(), Slot::EstimateMetadataBytes(0));
+}
 
 TEST_F(CacheSlotTest, Initialization) {
     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
