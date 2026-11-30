@@ -26,9 +26,10 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <stdexcept>
 #include <utility>
 #include <vector>
+
+#include "common/EasyAssert.h"
 
 namespace milvus::cachinglayer::internal {
 
@@ -84,7 +85,7 @@ class ChainedHashTable {
 
     explicit ChainedHashTable(const ChainedHashTableConfig config) {
         if (config.buckets_power >= std::numeric_limits<size_t>::digits || config.locks_power > config.buckets_power) {
-            throw std::invalid_argument("Invalid ChainedHashTable bucket/lock powers");
+            ThrowInfo(ErrorCode::InvalidParameter, "Invalid ChainedHashTable bucket/lock powers");
         }
         buckets_.resize(size_t{1} << config.buckets_power);
         const auto num_locks = size_t{1} << config.locks_power;

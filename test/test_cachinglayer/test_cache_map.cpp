@@ -586,9 +586,11 @@ TEST_F(CacheMapTest, BlockedKeyComparisonAllowsPutAndGetOrCreateOnAnotherStripe)
 
 TEST_F(CacheMapTest, InvalidIndexConfigurationIsRejected) {
     using Cache = CacheMap<int, int>;
-    EXPECT_THROW((Cache(dlist_, {.buckets_power = 1, .locks_power = 2})), std::invalid_argument);
-    EXPECT_THROW((Cache(dlist_, {.buckets_power = std::numeric_limits<size_t>::digits, .locks_power = 0})),
-                 std::invalid_argument);
+    const auto invalid_parameter = ::testing::Throws<SegcoreError>(
+        ::testing::Property(&SegcoreError::get_error_code, ErrorCode::InvalidParameter));
+    EXPECT_THAT([&] { Cache(dlist_, {.buckets_power = 1, .locks_power = 2}); }, invalid_parameter);
+    EXPECT_THAT([&] { Cache(dlist_, {.buckets_power = std::numeric_limits<size_t>::digits, .locks_power = 0}); },
+                invalid_parameter);
 }
 
 TEST(CacheMapLockingTest, UnpinWithinTouchWindowDoesNotWaitForListLock) {
@@ -1194,6 +1196,7 @@ TEST_F(CacheMapTest, BackgroundEvictionExpiresZeroBytePayloads) {
     CacheMap<int, Value> cache(dlist);
     auto value = std::make_unique<Value>();
     value->destroyed = &destroyed;
+    const auto disk_events_before = monitor::cache_eviction_event_total(StorageType::DISK).Value();
     ASSERT_TRUE(ReserveAndPut(cache, 1, value, {}));
     ASSERT_EQ(completion.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     // The destructor signal can arrive before detach_evicted(). IsEmpty takes
@@ -1201,6 +1204,7 @@ TEST_F(CacheMapTest, BackgroundEvictionExpiresZeroBytePayloads) {
     EXPECT_TRUE(dlist->IsEmpty());
     EXPECT_EQ(cache.Size(), 0);
     EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist), (ResourceUsage{0, 0}));
+    EXPECT_EQ(monitor::cache_eviction_event_total(StorageType::DISK).Value(), disk_events_before);
 }
 
 #ifdef ENABLE_SYNCPOINT

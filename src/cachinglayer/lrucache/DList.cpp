@@ -717,7 +717,9 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
             expected_eviction.ToString(), min_eviction.ToString(), size_to_evict.ToString(), usageInfo());
     }
 
-    cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
+    if (size_to_evict.AnyGTZero()) {
+        cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
+    }
     for (size_t i = 0; i < to_evict.size(); ++i) {
         auto* const list_node = to_evict[i];
         popItem(list_node);   // must succeed, otherwise the node is not in the list

@@ -657,8 +657,8 @@ struct CacheMap<Key, Value>::CacheState {
 
     explicit CacheState(std::shared_ptr<internal::DList> domain, const IndexConfig index_config)
         : dlist(std::move(domain)), entries(index_config), inflight_creations(entries.getNumStripes()) {
-        if (!dlist || !dlist->event_base_thread_) {
-            ThrowInfo(ErrorCode::InvalidParameter, "Keyed cache requires an initialized eviction-enabled DList");
+        if (!dlist) {
+            ThrowInfo(ErrorCode::InvalidParameter, "Keyed cache requires an initialized DList");
         }
     }
 
