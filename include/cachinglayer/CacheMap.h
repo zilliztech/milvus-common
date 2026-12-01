@@ -4,7 +4,6 @@
 
 #include <folly/CancellationToken.h>
 #include <folly/Expected.h>
-#include <folly/Function.h>
 #include <folly/OperationCancelled.h>
 #include <folly/Try.h>
 #include <folly/Unit.h>
@@ -15,7 +14,6 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -25,7 +23,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include "cachinglayer/lrucache/ChainedHashTable.h"
 #include "cachinglayer/lrucache/DList.h"
@@ -42,10 +39,6 @@ template <CacheMapKey Key, typename Value>
 class CacheMap {
     struct CacheState;
     struct Entry;
-    struct Creation;
-    // Index only active factories. Ordered hash groups keep the leader's iterator
-    // valid across other requests and allow cleanup without calling user key operations.
-    using Creations = std::multimap<size_t, std::shared_ptr<Creation>>;
 
  public:
     // A move-only pin bound to this cache's Key and Value types. The typed
@@ -98,7 +91,6 @@ class CacheMap {
 
     using PinResult = folly::Expected<Pin, SegcoreError>;
     using Result = folly::Expected<folly::Unit, SegcoreError>;
-    using CreateResult = folly::Expected<std::pair<std::unique_ptr<Value>, ResourceUsage>, SegcoreError>;
 
     using IndexConfig = internal::ChainedHashTableConfig;
 
@@ -127,116 +119,6 @@ class CacheMap {
                 TEST_SYNC_POINT("CacheMap::Get:AfterLookup");
             }
             return PinResident(std::move(state), std::move(entry));
-        });
-    }
-
-    // Pin the resident value or run create() on a miss. Concurrent misses for this
-    // key share one factory result. The factory runs outside cache locks and returns
-    // the owned value and its resident usage, or a SegcoreError. A failed creation can be retried.
-    [[nodiscard]] PinResult
-    GetOrCreate(const Key& key, folly::FunctionRef<CreateResult()> create) noexcept {
-        const auto state = state_;
-        std::shared_ptr<Creation> flight;
-        std::optional<typename Creations::iterator> registration;
-        auto result = TryOperation("GetOrCreate", [&]() -> PinResult {
-            const auto hash = std::hash<Key>{}(key);
-            const auto bucket = state->entries.getBucket(hash);
-            std::shared_ptr<Entry> resident;
-            std::shared_ptr<Creation> joined;
-            {
-                std::lock_guard writer(bucket.mutex());
-                // Lookup and registration share the stripe to avoid a third resident lookup.
-                // Only try the node lock here. Eviction may already hold it while unlinking the key.
-                resident = bucket.findLocked(key);
-                auto hit = PinResident(state, resident, /*wait_for_node=*/false);
-                if (!hit || hit.value()) {
-                    return hit;
-                }
-                auto& creations = state->inflight_creations[bucket.stripe];
-                const auto [first, last] = creations.equal_range(hash);
-                for (auto it = first; it != last; ++it) {
-                    if (it->second->entry->cache_key == key) {
-                        joined = it->second;
-                        break;
-                    }
-                }
-                if (!joined) {
-                    registration =
-                        creations.emplace(hash, std::make_shared<Creation>(state.get(), key, hash, resident));
-                    flight = (*registration)->second;
-                }
-            }
-            // A joined caller must use the creation's outcome even if the old resident is erased and the cache closes.
-            if (joined) {
-                if (joined->creator == std::this_thread::get_id()) {
-                    return folly::makeUnexpected(
-                        SegcoreError(ErrorCode::InvalidParameter, "GetOrCreate recursively requested the same key"));
-                }
-                flight = std::move(joined);
-                return Pin{};
-            }
-            if (resident) {
-                TEST_SYNC_POINT("CacheMap::GetOrCreate:BeforePinResident");
-                auto hit = PinResident(state, resident);
-                if (!hit || hit.value()) {
-                    return hit;
-                }
-                std::lock_guard writer(bucket.mutex());
-                if (auto replacement = std::move(*flight->handoff)) {
-                    return replacement;
-                }
-                flight->handoff.reset();
-            }
-
-            if (state->closed) {
-                return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
-            }
-            // A detached wrapper may still be held by an earlier Get. Publish a fresh one in that case.
-            auto candidate = resident ? std::make_shared<Entry>(state.get(), key, hash) : flight->entry;
-            auto created = create();
-            if (!created) {
-                return folly::makeUnexpected(created.error());
-            }
-            auto& [value, bytes] = created.value();
-            if (!value) {
-                return folly::makeUnexpected(
-                    SegcoreError(ErrorCode::InvalidParameter, "GetOrCreate factory returned a null value"));
-            }
-            if (!bytes.AllGEZero()) {
-                return folly::makeUnexpected(
-                    SegcoreError(ErrorCode::InvalidParameter, "GetOrCreate factory returned negative resident bytes"));
-            }
-            return Publish(state, std::move(candidate), value, bytes, flight.get());
-        });
-
-        if (!flight) {
-            return result;
-        }
-        using Outcome = typename Creation::Outcome;
-        if (registration) {
-            flight->result = std::move(result);
-            // Use the saved hash and iterator even if the factory made user key operations throw.
-            const auto bucket = state->entries.getBucket(flight->entry->hash_hook.hash);
-            std::lock_guard lock(bucket.mutex());
-            state->inflight_creations[bucket.stripe].erase(*registration);
-            flight->Finish(state->closed ? Outcome::Cancelled : Outcome::Completed);
-        }
-        return TryOperation("GetOrCreate", [&]() -> PinResult {
-            if (!registration) {
-                TEST_SYNC_POINT("CacheMap::GetOrCreate:Joined");
-                flight->outcome.wait(Outcome::Pending, std::memory_order_acquire);
-            }
-            if (flight->outcome.load(std::memory_order_acquire) == Outcome::Cancelled) {
-                return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
-            }
-            if (!flight->result) {
-                return folly::makeUnexpected(flight->result.error());
-            }
-            // The creation's Pin stays valid even if the cache closes after completion.
-            const auto& entry = flight->result.value().entry_;
-            std::shared_lock lock(entry->mtx_);
-            state->PinLocked(*entry);
-            return Pin(state, entry);
         });
     }
 
@@ -425,10 +307,10 @@ class CacheMap {
 
  private:
     static PinResult
-    PinResident(std::shared_ptr<CacheState> state, std::shared_ptr<Entry> entry, const bool wait_for_node = true) {
+    PinResident(std::shared_ptr<CacheState> state, std::shared_ptr<Entry> entry) {
         std::shared_lock<std::shared_mutex> lock;
         if (entry) {
-            lock = wait_for_node ? std::shared_lock(entry->mtx_) : std::shared_lock(entry->mtx_, std::try_to_lock);
+            lock = std::shared_lock(entry->mtx_);
         }
         if (state->closed) {
             return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
@@ -444,19 +326,7 @@ class CacheMap {
     // The key is absent and the caller holds its stripe and the private candidate's node lock.
     static Pin
     PublishLocked(const std::shared_ptr<CacheState>& state, const auto& bucket, const std::shared_ptr<Entry>& entry,
-                  std::unique_ptr<Value>& value, const ResourceUsage bytes, const bool explicit_put) {
-        Pin* handoff = nullptr;
-        if (explicit_put) {
-            const auto& creations = state->inflight_creations[bucket.stripe];
-            const auto [first, last] = creations.equal_range(entry->hash_hook.hash);
-            for (auto it = first; it != last; ++it) {
-                auto& creation = *it->second;
-                if (creation.handoff && !*creation.handoff && creation.entry->cache_key == entry->cache_key) {
-                    handoff = &*creation.handoff;
-                    break;
-                }
-            }
-        }
+                  std::unique_ptr<Value>& value, const ResourceUsage bytes) {
         entry->value = std::move(value);
         entry->state_ = internal::ListNode::State::CACHED;
         entry->pin_count_.fetch_add(1);
@@ -464,17 +334,13 @@ class CacheMap {
         monitor::cache_kv_entry_count.Increment();
         monitor::cache_kv_loaded_bytes(StorageType::MEMORY).Increment(bytes.memory_bytes);
         monitor::cache_kv_loaded_bytes(StorageType::DISK).Increment(bytes.file_bytes);
-        if (handoff) {
-            state->PinLocked(*entry);
-            *handoff = Pin(state, entry);
-        }
         state->entries.prependLocked(bucket, entry);
         return Pin(state, entry);
     }
 
     static PinResult
     Publish(const std::shared_ptr<CacheState>& state, std::shared_ptr<Entry> entry, std::unique_ptr<Value>& value,
-            const ResourceUsage bytes, Creation* creation = nullptr) {
+            const ResourceUsage bytes) {
         if (state->closed) {
             return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
         }
@@ -497,33 +363,12 @@ class CacheMap {
                 return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
             }
             if (!existing) {
-                auto pin = PublishLocked(state, bucket, entry, value, bytes, !creation);
+                auto pin = PublishLocked(state, bucket, entry, value, bytes);
                 unlink.dismiss();
                 return pin;
             }
-            if (!creation) {
-                return folly::makeUnexpected(SegcoreError(ErrorCode::InvalidParameter, "CacheMap key already exists"));
-            }
-            creation->handoff.emplace();
+            return folly::makeUnexpected(SegcoreError(ErrorCode::InvalidParameter, "CacheMap key already exists"));
         }
-
-        // Pin the winner outside its stripe. Any Put that replaces it hands this creation a Pin
-        // under that same stripe, so a detached winner never requires another bucket lookup.
-        TEST_SYNC_POINT("CacheMap::GetOrCreate:BeforePinResident");
-        auto hit = PinResident(state, std::move(existing));
-        if (!hit || hit.value()) {
-            return hit;
-        }
-        std::lock_guard writer(bucket.mutex());
-        if (state->closed) {
-            return folly::makeUnexpected(SegcoreError(ErrorCode::FollyCancel, "CacheMap is closed"));
-        }
-        if (*creation->handoff) {
-            return std::move(*creation->handoff);
-        }
-        auto pin = PublishLocked(state, bucket, entry, value, bytes, false);
-        unlink.dismiss();
-        return pin;
     }
 
     // std::runtime_error copies share their diagnostic, including when allocation fails.
@@ -617,37 +462,6 @@ class CacheMap {
         std::unique_ptr<Value> value;
     };
 
-    struct Creation {
-        enum class Outcome : unsigned char { Pending, Completed, Cancelled };
-
-        Creation(CacheState* state, const Key& key, const size_t hash, const std::shared_ptr<Entry>& resident)
-            : entry(resident ? resident : std::make_shared<Entry>(state, key, hash)),
-              on_close(state->close_source.getToken(), [this] { Finish(Outcome::Cancelled); }) {
-            if (resident) {
-                handoff.emplace();
-            }
-        }
-
-        // Completion and Close race to wake every caller with the same outcome.
-        void
-        Finish(const Outcome terminal) noexcept {
-            auto pending = Outcome::Pending;
-            if (outcome.compare_exchange_strong(pending, terminal, std::memory_order_release)) {
-                outcome.notify_all();
-            }
-        }
-
-        const std::shared_ptr<Entry> entry;
-        const std::thread::id creator = std::this_thread::get_id();
-        // Engaged while resolving an observed resident outside its stripe. A replacing insertion
-        // supplies one Pin before it becomes visible. Access is protected by the stripe.
-        std::optional<Pin> handoff;
-        // The creator writes the result. Callers read it only after observing Completed.
-        PinResult result{Pin{}};
-        std::atomic<Outcome> outcome{Outcome::Pending};
-        folly::CancellationCallback on_close;
-    };
-
     const std::shared_ptr<CacheState> state_;
 };
 
@@ -656,7 +470,7 @@ struct CacheMap<Key, Value>::CacheState {
     using Map = internal::ChainedHashTable<Key, Entry, &Entry::hash_hook>;
 
     explicit CacheState(std::shared_ptr<internal::DList> domain, const IndexConfig index_config)
-        : dlist(std::move(domain)), entries(index_config), inflight_creations(entries.getNumStripes()) {
+        : dlist(std::move(domain)), entries(index_config) {
         if (!dlist) {
             ThrowInfo(ErrorCode::InvalidParameter, "Keyed cache requires an initialized DList");
         }
@@ -744,8 +558,6 @@ struct CacheMap<Key, Value>::CacheState {
 
     const std::shared_ptr<internal::DList> dlist;
     Map entries;
-    // Each registry is accessed only while the corresponding index stripe is locked.
-    std::vector<Creations> inflight_creations;
     std::atomic<bool> closed{false};
     folly::CancellationSource close_source;
 };

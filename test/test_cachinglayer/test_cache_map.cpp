@@ -313,13 +313,8 @@ TEST_F(CacheMapTest, CustomKeyCleanupDoesNotInvokeHashOrEquality) {
     const ResourceUsage reservation{internal::DListTestFriend::get_max_memory(*dlist_).memory_bytes -
                                         internal::DListTestFriend::get_used_memory(*dlist_).memory_bytes + 1,
                                     0};
-    auto failed = cache->GetOrCreate({1, 4}, []() -> CacheMap<CacheMapTestKey, int>::CreateResult {
-        CacheMapTestKey::fail_hash = true;
-        CacheMapTestKey::fail_equal = true;
-        return folly::makeUnexpected(SegcoreError(ErrorCode::FileReadFailed, "metadata read failed"));
-    });
-    ASSERT_FALSE(failed);
-    EXPECT_EQ(failed.error().get_error_code(), ErrorCode::FileReadFailed);
+    CacheMapTestKey::fail_hash = true;
+    CacheMapTestKey::fail_equal = true;
     ASSERT_TRUE(SemiInlineGet(dlist_->ReserveLoadingResourceWithTimeout(reservation, std::chrono::milliseconds(0))));
     EXPECT_LT(cache->Size(), 3);
     dlist_->ReleaseLoadingResource(reservation);
@@ -355,69 +350,6 @@ TEST_F(CacheMapTest, GetPinsTheInsertedValueAndMissDoesNotInsert) {
     EXPECT_EQ(cache_->Size(), 1);
     EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{sizeof(int), 0}));
     EXPECT_EQ(internal::DListTestFriend::get_loading_memory(*dlist_), ResourceUsage{});
-}
-
-TEST_F(CacheMapTest, GetOrCreateCallsFactoryOnlyOnMiss) {
-    int calls = 0;
-    auto create = [&] { return std::pair{std::make_unique<int>(++calls), ResourceUsage{32, 0}}; };
-    auto first = cache_->GetOrCreate("a", create);
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(first.value());
-    EXPECT_EQ(*first.value(), 1);
-    {
-        auto second = cache_->GetOrCreate("a", create);
-        ASSERT_TRUE(second);
-        EXPECT_EQ(&*second.value(), &*first.value());
-        EXPECT_EQ(calls, 1);
-        EXPECT_EQ(cache_->Size(), 1);
-        EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{32, 0}));
-        first.value() = {};
-        EXPECT_EQ(cache_->Erase("a").error().get_error_code(), ErrorCode::UnexpectedError);
-    }
-    ASSERT_TRUE(cache_->Erase("a"));
-    auto next = cache_->GetOrCreate("a", create);
-    ASSERT_TRUE(next);
-    EXPECT_EQ(*next.value(), 2);
-}
-
-TEST_F(CacheMapTest, GetOrCreateUsesValuePublishedByPutWhileFactoryRuns) {
-    auto result = cache_->GetOrCreate("a", [&] {
-        auto first = std::make_unique<int>(7);
-        EXPECT_TRUE(ReserveAndPut(*cache_, "a", first, {16, 0}));
-        return std::pair{std::make_unique<int>(9), ResourceUsage{64, 0}};
-    });
-    ASSERT_TRUE(result);
-    EXPECT_EQ(*result.value(), 7);
-    EXPECT_EQ(cache_->Size(), 1);
-    EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{16, 0}));
-}
-
-TEST_F(CacheMapTest, GetOrCreateReportsCloseDuringFailingFactory) {
-    auto result = cache_->GetOrCreate("a", [&]() -> CacheMap<std::string, int>::CreateResult {
-        cache_.reset();
-        throw SegcoreError(ErrorCode::FileReadFailed, "metadata read failed");
-    });
-    ASSERT_FALSE(result);
-    EXPECT_EQ(result.error().get_error_code(), ErrorCode::FollyCancel);
-}
-
-TEST_F(CacheMapTest, GetOrCreateScansTheResidentBucketTwiceOnCreation) {
-    CacheMap<CacheMapTestKey, int> cache(dlist_);
-    auto sentinel = std::make_unique<int>(1);
-    ASSERT_TRUE(ReserveAndPut(cache, {1, 1}, sentinel, {32, 0}));
-    int calls = 0;
-    auto create = [&] { return std::pair{std::make_unique<int>(++calls), ResourceUsage{32, 0}}; };
-    // Every key hashes to the same bucket. Each miss compares with the one resident sentinel.
-    CacheMapTestKey::comparisons = 0;
-    auto created = cache.GetOrCreate({1, 2}, create);
-    ASSERT_TRUE(created && created.value());
-    EXPECT_EQ(CacheMapTestKey::comparisons, 2);
-    CacheMapTestKey::comparisons = 0;
-    auto hit = cache.GetOrCreate({1, 2}, create);
-    ASSERT_TRUE(hit && hit.value());
-    EXPECT_EQ(CacheMapTestKey::comparisons, 1);
-    EXPECT_EQ(calls, 1);
-    EXPECT_EQ(&*created.value(), &*hit.value());
 }
 
 TEST_F(CacheMapTest, UnReserveAfterAbandonedLoadReturnsCapacityWithoutPublishing) {
@@ -535,53 +467,34 @@ TEST_F(CacheMapTest, GetOnAnotherStripeDoesNotWaitForBlockedKeyComparison) {
     EXPECT_EQ(*second_pin, 9);
 }
 
-TEST_F(CacheMapTest, BlockedKeyComparisonAllowsPutAndGetOrCreateOnAnotherStripe) {
-    for (const bool blocked_put : {false, true}) {
-        SCOPED_TRACE(blocked_put);
-        CacheMap<CacheMapBlockingKey, int> cache(dlist_, {.buckets_power = 1, .locks_power = 1});
-        auto first = std::make_unique<int>(7);
-        ASSERT_TRUE(ReserveAndPut(cache, {0}, first, {32, 0}));
-        auto unused_factory = [] {
-            ADD_FAILURE() << "A resident key must skip the factory";
-            return std::pair{std::make_unique<int>(0), ResourceUsage{}};
+TEST_F(CacheMapTest, BlockedKeyComparisonAllowsPutOnAnotherStripe) {
+    CacheMap<CacheMapBlockingKey, int> cache(dlist_, {.buckets_power = 1, .locks_power = 1});
+    auto first = std::make_unique<int>(7);
+    ASSERT_TRUE(ReserveAndPut(cache, {0}, first, {32, 0}));
+    folly::Baton<> comparing, resume;
+    auto blocked = std::async(std::launch::async, [&] {
+        CacheMapBlockingKey::on_equal = [&] {
+            comparing.post();
+            resume.wait();
         };
-        folly::Baton<> comparing, resume;
-        auto blocked = std::async(std::launch::async, [&] {
-            CacheMapBlockingKey::on_equal = [&] {
-                comparing.post();
-                resume.wait();
-            };
-            if (blocked_put) {
-                auto duplicate = std::make_unique<int>(0);
-                return ReserveAndPut(cache, {0}, duplicate, {32, 0});
-            }
-            return cache.GetOrCreate({0}, unused_factory);
-        });
-        auto unblock = folly::makeGuard([&] { resume.post(); });
-        ASSERT_TRUE(comparing.try_wait_for(std::chrono::seconds(5)));
-        auto independent = std::async(std::launch::async, [&] {
-            auto second = std::make_unique<int>(9);
-            auto published = ReserveAndPut(cache, {3}, second, {32, 0});
-            if (!published) {
-                return published;
-            }
-            return cache.GetOrCreate({3}, unused_factory);
-        });
-        EXPECT_EQ(independent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-        resume.post();
-        unblock.dismiss();
-        auto a = blocked.get();
-        auto b = independent.get();
-        ASSERT_TRUE(b && b.value());
-        if (blocked_put) {
-            ASSERT_FALSE(a);
-            EXPECT_EQ(a.error().get_error_code(), ErrorCode::InvalidParameter);
-        } else {
-            ASSERT_TRUE(a && a.value());
-            EXPECT_EQ(*a.value(), 7);
-        }
-        EXPECT_EQ(*b.value(), 9);
-    }
+        auto duplicate = std::make_unique<int>(0);
+        return ReserveAndPut(cache, {0}, duplicate, {32, 0});
+    });
+    auto unblock = folly::makeGuard([&] { resume.post(); });
+    ASSERT_TRUE(comparing.try_wait_for(std::chrono::seconds(5)));
+    auto independent = std::async(std::launch::async, [&] {
+        auto second = std::make_unique<int>(9);
+        return ReserveAndPut(cache, {3}, second, {32, 0});
+    });
+    EXPECT_EQ(independent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    resume.post();
+    unblock.dismiss();
+    auto duplicate = blocked.get();
+    ASSERT_FALSE(duplicate);
+    EXPECT_EQ(duplicate.error().get_error_code(), ErrorCode::InvalidParameter);
+    auto published = independent.get();
+    ASSERT_TRUE(published && published.value());
+    EXPECT_EQ(*published.value(), 9);
 }
 
 TEST_F(CacheMapTest, InvalidIndexConfigurationIsRejected) {
@@ -966,17 +879,6 @@ TEST_F(CacheMapTest, RejectsInvalidValuesWithoutChangingExistingData) {
     EXPECT_NE(value, nullptr);
     EXPECT_EQ(cache_->Size(), 0);
     EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{0, 0}));
-    EXPECT_EQ(cache_->GetOrCreate("a", [] { return std::pair{std::unique_ptr<int>{}, ResourceUsage{32, 0}}; })
-                  .error()
-                  .get_error_code(),
-              ErrorCode::InvalidParameter);
-    auto failed = cache_->GetOrCreate("a", []() -> CacheMap<std::string, int>::CreateResult {
-        throw SegcoreError(ErrorCode::FileReadFailed, "metadata load failed");
-    });
-    ASSERT_FALSE(failed);
-    EXPECT_EQ(failed.error().get_error_code(), ErrorCode::FileReadFailed);
-    EXPECT_STREQ(failed.error().what(), "metadata load failed");
-    EXPECT_EQ(cache_->Size(), 0);
 }
 
 TEST(CacheMapAccountingTest, IntegerKeysAndDiskLimitsShareTheSameAdmission) {
@@ -1228,12 +1130,7 @@ TEST_F(CacheMapTest, PutWaitingForDListLeavesItsIndexStripeAvailable) {
     });
     auto unblock = folly::makeGuard([&] { list_lock.unlock(); });
     ASSERT_TRUE(publishing.try_wait_for(std::chrono::seconds(5)));
-    auto reader = std::async(std::launch::async, [&] {
-        return cache.GetOrCreate(1, [] {
-            ADD_FAILURE() << "The key is already resident";
-            return std::pair{std::make_unique<int>(0), ResourceUsage{}};
-        });
-    });
+    auto reader = std::async(std::launch::async, [&] { return cache.Get(1); });
     EXPECT_EQ(reader.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     list_lock.unlock();
     unblock.dismiss();
@@ -1241,238 +1138,6 @@ TEST_F(CacheMapTest, PutWaitingForDListLeavesItsIndexStripeAvailable) {
     auto hit = reader.get();
     ASSERT_TRUE(hit && hit.value());
     EXPECT_EQ(*hit.value(), 7);
-}
-
-TEST_F(CacheMapTest, GetOrCreateFinishesAContendedLookupWithoutRescanning) {
-    struct Value {
-        int number;
-        folly::Baton<>* erasing = nullptr;
-        folly::Baton<>* resume = nullptr;
-        ~Value() {
-            if (erasing) {
-                erasing->post();
-                EXPECT_TRUE(resume->try_wait_for(std::chrono::seconds(5)));
-            }
-        }
-    };
-    using Cache = CacheMap<int, Value>;
-    for (const bool replace : {false, true}) {
-        SCOPED_TRACE(replace);
-        folly::Baton<> erasing, resume, waiter_ready, deliver;
-        auto cache = std::make_unique<Cache>(dlist_);
-        auto first = std::make_unique<Value>();
-        first->number = 7;
-        first->erasing = &erasing;
-        first->resume = &resume;
-        ASSERT_TRUE(ReserveAndPut(*cache, 1, first, {32, 0}));
-        auto erased = std::async(std::launch::async, [&] { return cache->Erase(1); });
-        auto unblock = folly::makeGuard([&] { resume.post(); });
-        ASSERT_TRUE(erasing.try_wait_for(std::chrono::seconds(5)));
-
-        std::atomic<int> calls{0};
-        auto create = [&] {
-            ++calls;
-            auto value = std::make_unique<Value>();
-            value->number = 9;
-            return std::pair{std::move(value), ResourceUsage{64, 0}};
-        };
-        auto* sync = milvus::SyncPoint::GetInstance();
-        auto reset = folly::makeGuard([&] { sync->Reset(); });
-        std::future<Cache::PinResult> waiter;
-        int waits = 0;
-        auto on_lookup = [&, leader = std::this_thread::get_id()](void*) {
-            if (std::this_thread::get_id() != leader) {
-                waiter_ready.post();
-                EXPECT_TRUE(deliver.try_wait_for(std::chrono::seconds(5)));
-                return;
-            }
-            if (++waits == 1) {
-                // Both callers see the old entry while Erase holds its node lock.
-                waiter = std::async(std::launch::async, [&] { return cache->GetOrCreate(1, create); });
-                EXPECT_TRUE(waiter_ready.try_wait_for(std::chrono::seconds(5)));
-                resume.post();
-                unblock.dismiss();
-                ASSERT_TRUE(erased.get());
-                if (replace) {
-                    auto replacement = std::make_unique<Value>();
-                    replacement->number = 42;
-                    ASSERT_TRUE(ReserveAndPut(*cache, 1, replacement, {32, 0}));
-                }
-            }
-        };
-        sync->SetCallBack("CacheMap::GetOrCreate:BeforePinResident", on_lookup);
-        sync->SetCallBack("CacheMap::GetOrCreate:Joined", on_lookup);
-        sync->EnableProcessing();
-        auto result = cache->GetOrCreate(1, create);
-        EXPECT_EQ(cache->Size(), 1);
-        cache.reset();
-        deliver.post();
-        ASSERT_TRUE(waiter.valid());
-        auto second = waiter.get();
-        ASSERT_TRUE(result && result.value());
-        ASSERT_TRUE(second) << second.error().what();
-        ASSERT_TRUE(second.value());
-        EXPECT_EQ(&*second.value(), &*result.value());
-        EXPECT_EQ(result.value()->number, replace ? 42 : 9);
-        EXPECT_EQ(calls.load(), replace ? 0 : 1);
-        EXPECT_EQ(waits, 1);
-    }
-}
-
-TEST_F(CacheMapTest, GetOrCreatePublishesOnceWhenTheWinningPutIsErased) {
-    enum class Race { Erase, Replace, ReplaceAndClose };
-    const ResourceUsage bytes{32, 0};
-    for (const auto race : {Race::Erase, Race::Replace, Race::ReplaceAndClose}) {
-        SCOPED_TRACE(static_cast<int>(race));
-        using Cache = CacheMap<CacheMapTestKey, int>;
-        auto cache = std::make_unique<Cache>(dlist_);
-        const CacheMapTestKey key{1, 1};
-        auto sentinel = std::make_unique<int>(0);
-        ASSERT_TRUE(ReserveAndPut(*cache, {1, 0}, sentinel, bytes));
-        auto* sync = milvus::SyncPoint::GetInstance();
-        auto reset = folly::makeGuard([&] { sync->Reset(); });
-        int waits = 0;
-        sync->SetCallBack("CacheMap::GetOrCreate:BeforePinResident", [&](void*) {
-            if (++waits == 1) {
-                std::async(std::launch::async, [&] {
-                    ASSERT_TRUE(cache->Erase(key));
-                    if (race != Race::Erase) {
-                        auto replacement = std::make_unique<int>(42);
-                        ASSERT_TRUE(ReserveAndPut(*cache, key, replacement, bytes));
-                        // The waiting creation now holds its own Pin on the replacement.
-                        EXPECT_EQ(cache->Erase(key).error().get_error_code(), ErrorCode::UnexpectedError);
-                    }
-                    if (race == Race::ReplaceAndClose) {
-                        cache.reset();
-                    }
-                }).get();
-            }
-        });
-        sync->EnableProcessing();
-        int calls = 0;
-        // All keys collide. The first scan sees the sentinel, the second the competing Put.
-        // Writer-thread key comparisons are independent of the caller's count.
-        CacheMapTestKey::comparisons = 0;
-        auto result = cache->GetOrCreate(key, [&] {
-            ++calls;
-            std::async(std::launch::async, [&] {
-                auto first = std::make_unique<int>(7);
-                ASSERT_TRUE(ReserveAndPut(*cache, key, first, bytes));
-            }).get();
-            return std::pair{std::make_unique<int>(9), ResourceUsage{64, 0}};
-        });
-        EXPECT_EQ(CacheMapTestKey::comparisons, 2);
-        EXPECT_EQ(calls, 1);
-        EXPECT_EQ(waits, 1);
-        if (race == Race::ReplaceAndClose) {
-            ASSERT_FALSE(result);
-            EXPECT_EQ(result.error().get_error_code(), ErrorCode::FollyCancel);
-            EXPECT_TRUE(dlist_->IsEmpty());
-            EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
-        } else {
-            ASSERT_TRUE(result && result.value());
-            EXPECT_EQ(*result.value(), race == Race::Replace ? 42 : 9);
-            EXPECT_EQ(cache->Size(), 2);
-            EXPECT_EQ(internal::DListTestFriend::get_used_memory(*dlist_),
-                      (ResourceUsage{race == Race::Replace ? 64 : 96, 0}));
-        }
-    }
-}
-
-TEST_F(CacheMapTest, GetOrCreateSharesOneFactoryAndItsOutcome) {
-    using Cache = CacheMap<CacheMapTestKey, int>;
-    enum class CloseAt { Never, DuringFactory, AfterCompletion };
-    auto* sync = milvus::SyncPoint::GetInstance();
-    const auto run = [&](ErrorCode factory_code, CloseAt close) {
-        SCOPED_TRACE(::testing::Message()
-                     << "factory_code=" << static_cast<int>(factory_code) << ", close=" << static_cast<int>(close));
-        auto cache = std::make_unique<Cache>(dlist_);
-        auto* map = cache.get();
-        folly::Baton<> started, joined, resume, deliver;
-        std::atomic<int> calls{0};
-        auto create = [&]() -> Cache::CreateResult {
-            if (++calls == 1) {
-                started.post();
-                resume.wait();
-            }
-            if (factory_code == ErrorCode::FileReadFailed) {
-                return folly::makeUnexpected(SegcoreError(factory_code, "metadata read failed in factory"));
-            }
-            if (factory_code == ErrorCode::UnexpectedError) {
-                throw std::runtime_error("metadata read failed in factory");
-            }
-            return std::pair{std::make_unique<int>(7), ResourceUsage{32, 0}};
-        };
-        auto reset = folly::makeGuard([&] { sync->Reset(); });
-        sync->SetCallBack("CacheMap::GetOrCreate:Joined", [&](void*) {
-            joined.post();
-            if (close == CloseAt::AfterCompletion) {
-                deliver.wait();
-            }
-        });
-        sync->EnableProcessing();
-        std::future<Cache::PinResult> waiter, unrelated;
-        auto leader = std::async(std::launch::async, [&] { return map->GetOrCreate({1, 1}, create); });
-        auto unblock = folly::makeGuard([&] {
-            resume.post();
-            deliver.post();
-        });
-        ASSERT_TRUE(started.try_wait_for(std::chrono::seconds(5)));
-        EXPECT_FALSE(map->Get({1, 1}).value());
-        EXPECT_EQ(map->Size(), 0);
-        waiter = std::async(std::launch::async, [&] { return map->GetOrCreate({1, 1}, create); });
-        ASSERT_TRUE(joined.try_wait_for(std::chrono::seconds(2)));
-        // The key has the same hash. Its factory can still finish while the first one is blocked.
-        unrelated = std::async(std::launch::async, [&] {
-            return map->GetOrCreate({1, 2}, [] { return std::pair{std::make_unique<int>(9), ResourceUsage{8, 0}}; });
-        });
-        ASSERT_EQ(unrelated.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-        if (close == CloseAt::DuringFactory) {
-            cache.reset();
-            EXPECT_EQ(waiter.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-        }
-        resume.post();
-        auto first = leader.get();
-        if (close == CloseAt::AfterCompletion) {
-            cache.reset();
-        }
-        deliver.post();
-        unblock.dismiss();
-        auto second = waiter.get();
-        ASSERT_TRUE(unrelated.get());
-        EXPECT_EQ(calls.load(), 1);
-        const auto expected = close == CloseAt::DuringFactory ? ErrorCode::FollyCancel : factory_code;
-        if (expected == ErrorCode::Success) {
-            ASSERT_TRUE(first);
-            ASSERT_TRUE(second);
-            EXPECT_EQ(&*first.value(), &*second.value());
-            first.value() = {};
-            EXPECT_EQ(*second.value(), 7);
-            if (cache) {
-                EXPECT_EQ(map->Erase({1, 1}).error().get_error_code(), ErrorCode::UnexpectedError);
-            }
-        } else {
-            ASSERT_FALSE(first);
-            ASSERT_FALSE(second);
-            EXPECT_EQ(first.error().get_error_code(), expected);
-            EXPECT_EQ(second.error().get_error_code(), expected);
-            EXPECT_STREQ(first.error().what(), second.error().what());
-            if (cache) {
-                EXPECT_STREQ(first.error().what(), "metadata read failed in factory");
-                EXPECT_STREQ(second.error().what(), "metadata read failed in factory");
-                EXPECT_FALSE(map->Get({1, 1}).value());
-                auto retried =
-                    map->GetOrCreate({1, 1}, [] { return std::pair{std::make_unique<int>(11), ResourceUsage{16, 0}}; });
-                ASSERT_TRUE(retried);
-                EXPECT_EQ(*retried.value(), 11);
-            }
-        }
-    };
-    for (const auto code : {ErrorCode::Success, ErrorCode::FileReadFailed, ErrorCode::UnexpectedError}) {
-        run(code, CloseAt::Never);
-        run(code, CloseAt::DuringFactory);
-        run(code, CloseAt::AfterCompletion);
-    }
 }
 
 TEST_F(CacheMapTest, ReserveReportsAllocationFailureBeforeEnqueue) {

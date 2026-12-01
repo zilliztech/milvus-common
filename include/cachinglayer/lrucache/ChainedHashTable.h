@@ -179,11 +179,6 @@ class ChainedHashTable {
         return buckets_.size();
     }
 
-    size_t
-    getNumStripes() const noexcept {
-        return locks_mask_ + 1;
-    }
-
  private:
     std::vector<std::shared_ptr<T>> buckets_;
     std::unique_ptr<std::mutex[]> locks_;
