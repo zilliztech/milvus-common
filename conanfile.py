@@ -16,14 +16,14 @@ class MilvusCommonConan(ConanFile):
         "glog/0.7.1#a306e61d7b8311db8cb148ad62c48030",
         "prometheus-cpp/1.2.4#0918d66c13f97acb7809759f9de49b3f",
         "gflags/2.2.2#7671803f1dc19354cc90bd32874dcfda",
-        "opentelemetry-cpp/1.23.0@milvus/dev#11bc565ec6e82910ae8f7471da756720",
+        "opentelemetry-cpp/1.23.0@milvus/dev#4499df7314afb2f93738176858a249b7",
         "grpc/1.67.1@milvus/dev#efeaa484b59bffaa579004d5e82ec4fd",
         "abseil/20250127.0#481edcc75deb0efb16500f511f0f0a1c",
         "xz_utils/5.4.5#fc4e36861e0a47ecd4a40a00e6d29ac8",
         "zlib/1.3.1#8045430172a5f8d56ba001b14561b4ea",
         "libevent/2.1.12#95065aaefcd58d3956d6dfbfc5631d97",
-        "folly/2026.04.20.00@milvus/dev#06852bea5b6449f0c4eb0df002b5779c",
-        "boost/1.83.0#4e8a94ac1b88312af95eded83cd81ca8",
+        "folly/2026.04.20.00@milvus/dev#7af84eb7ee82c6db7a4d659999b8f586",
+        "boost/1.83.0@milvus/dev#b28dcffaf033d2578693838cde973f64",
     )
 
     options = {
@@ -59,8 +59,11 @@ class MilvusCommonConan(ConanFile):
         # Force overrides openssl to resolve opentelemetry-cpp's transitive deps
         self.requires("openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b", force=True, override=True)
         self.requires("libcurl/8.10.1#a3113369c86086b0e84231844e7ed0a9", force=True, override=True)
-        # folly/2026.x recipe still pins fmt/10.2.1; align on fmt/11 (matches knowhere)
-        self.requires("fmt/11.2.0#eb98daa559c7c59d591f4720dde4cd5c", force=True)
+        # force=True keeps this fmt revision authoritative for transitive
+        # consumers (e.g. opentelemetry-cpp). The folly recipe revision from
+        # conanfiles PR #224 already requires fmt/11.2.0 for non-MSVC
+        # toolchains, so this aligns with it (matches knowhere).
+        self.requires("fmt/11.2.0@milvus/dev#9e6db8ce0c09fbec6b24e461cf520c53", force=True)
         # nlohmann_json is a direct dependency (used in Tracer.cpp) and also forces
         # the transitive version from opentelemetry-cpp to align
         self.requires("nlohmann_json/3.11.3#ffb9e9236619f1c883e36662f944345d", force=True)

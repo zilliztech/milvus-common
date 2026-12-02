@@ -159,9 +159,11 @@ StartSpan(const std::string& name, TraceContext* parentCtx) {
         if (EmptyTraceID(parentCtx) || EmptySpanID(parentCtx)) {
             return noop_trace_provider->GetTracer("noop")->StartSpan("noop");
         }
-        opts.parent = trace::SpanContext(trace::TraceId({parentCtx->traceID, trace::TraceId::kSize}),
-                                         trace::SpanId({parentCtx->spanID, trace::SpanId::kSize}),
-                                         trace::TraceFlags(parentCtx->traceFlags), true);
+        opts.parent = trace::SpanContext(
+            trace::TraceId(
+                nostd::span<const uint8_t, trace::TraceId::kSize>(parentCtx->traceID, trace::TraceId::kSize)),
+            trace::SpanId(nostd::span<const uint8_t, trace::SpanId::kSize>(parentCtx->spanID, trace::SpanId::kSize)),
+            trace::TraceFlags(parentCtx->traceFlags), true);
     }
     return GetTracer()->StartSpan(name, opts);
 }
@@ -176,9 +178,11 @@ StartSpan(const char* name, TraceContext* parentCtx) {
         if (EmptyTraceID(parentCtx) || EmptySpanID(parentCtx)) {
             return noop_trace_provider->GetTracer("noop")->StartSpan("noop");
         }
-        opts.parent = trace::SpanContext(trace::TraceId({parentCtx->traceID, trace::TraceId::kSize}),
-                                         trace::SpanId({parentCtx->spanID, trace::SpanId::kSize}),
-                                         trace::TraceFlags(parentCtx->traceFlags), true);
+        opts.parent = trace::SpanContext(
+            trace::TraceId(
+                nostd::span<const uint8_t, trace::TraceId::kSize>(parentCtx->traceID, trace::TraceId::kSize)),
+            trace::SpanId(nostd::span<const uint8_t, trace::SpanId::kSize>(parentCtx->spanID, trace::SpanId::kSize)),
+            trace::TraceFlags(parentCtx->traceFlags), true);
     }
     return GetTracer()->StartSpan(nostd::string_view{name}, opts);
 }
