@@ -19,7 +19,7 @@ Milvus Common is a core component library that serves as a bridge between Milvus
 ### Prepare
 
 ```
-pip install conan==2.25.1
+pip install conan==2.33.0
 conan profile detect
 conan remote add default-conan-local2 https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2
 ```
@@ -34,6 +34,7 @@ Useful Makefile variables:
 - `BUILD_TYPE`: CMake/Conan build type, default `Release`.
 - `CONAN_CPPSTD`: C++ standard passed to Conan, default `20`.
 - `CONAN_EXTRA`: extra arguments passed to `conan install`.
+- `CONAN_PROFILE`: path to a custom Conan profile used for both host and build (e.g. one that pins a specific compiler and, via `[conf] tools.build:compiler_executables`, the compiler binaries), default empty.
 - `CMAKE_EXTRA`: extra arguments passed to `cmake -S . -B build`, for example `-DCMAKE_VERBOSE_MAKEFILE=ON`.
 - `NPROC`: parallel job count for Conan dependency builds and CMake builds.
 
@@ -50,3 +51,51 @@ Use `make test` to enable the Conan unit-test option that installs GTest.
 ```
 make test
 ```
+
+### Build with a different compiler
+
+`make` uses whatever compiler `conan profile detect` finds by default. The
+project is also verified to build with:
+
+- gcc 12, 13, 14, 15, 16
+- clang 17, 19, 21, 22, 23
+
+To build with a specific compiler, install it and make both Conan and the
+build tools use it.
+
+**Option 1: a custom Conan profile (recommended).** Generate it with
+`conan profile detect`, pointing `CC/CXX` at the target compiler so detection
+keys off it, then pin the exact compiler binaries via
+`tools.build:compiler_executables`:
+
+```
+CC=gcc-15 CXX=g++-15 conan profile detect --name gcc15 --force
+printf '\n[conf]\ntools.build:compiler_executables={"c":"gcc-15","cpp":"g++-15"}\n' >> "$(conan profile path gcc15)"
+make CONAN_PROFILE=gcc15
+```
+
+**Option 2: environment + `CONAN_EXTRA`.** Point the build tools at the
+compiler binaries and pass the matching Conan settings:
+
+```
+CC=gcc-15 CXX=g++-15 \
+  make CONAN_EXTRA='-s compiler=gcc -s compiler.version=15 -s compiler.libcxx=libstdc++11'
+```
+
+Notes:
+
+- **Clean the build directory when switching compilers.** CMake caches the
+  compiler in `build/`, so a subsequent `make` with different `CC/CXX` keeps
+  using the previously cached compiler. Run `make clean` first, or use a
+  separate `BUILD_DIR` per toolchain.
+- Conan settings (`-s` or a profile's `[settings]`) only describe the compiler;
+  the binaries that CMake/dependencies actually invoke come from `CC/CXX`/`PATH`
+  or `tools.build:compiler_executables`. On macOS, Homebrew `llvm@N`/`gcc@N` are
+  keg-only, so put their `bin` directory on `PATH` (or set `CC/CXX`); `SDKROOT`
+  is handled by the Makefile.
+- gcc-16 is not packaged by Ubuntu apt or the toolchain PPA. Homebrew-on-Linux's
+  `gcc@16` works on ubuntu-24.04 (its bundled glibc 2.39 matches), but not on
+  ubuntu-22.04 (glibc 2.35).
+- clang-17 support relies on the folly recipe requiring the patched
+  `libsodium@milvus/dev` (upstream libsodium #1321), which lets libsodium build
+  on Apple Silicon.
