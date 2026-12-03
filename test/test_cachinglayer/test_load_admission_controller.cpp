@@ -44,6 +44,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "folly/executors/ManualExecutor.h"
 #include "gtest/gtest.h"
+#include "syncpoint/sync_point.h"
 
 namespace milvus::cachinglayer {
 namespace {
@@ -208,6 +209,35 @@ TEST_F(LoadAdmissionControllerAsyncTest, RejectedSlotShrinkRetriesAfterRelease) 
     EXPECT_EQ(result.reserved, expected);
     EXPECT_EQ(list.ReleaseLoadingResource({{}, {}, demand}, &complete), expected);
 }
+
+#ifdef ENABLE_SYNCPOINT
+TEST_F(LoadAdmissionControllerAsyncTest, FailedSlotPolicyRefreshStillNotifiesWaiter) {
+    auto* sync = SyncPoint::GetInstance();
+    int attempts = 0;
+    const char* refresh_point = "LoadAdmissionController::RefreshSlotPolicy";
+    sync->SetCallBack(refresh_point, [&](void* fail_refresh) { *static_cast<bool*>(fail_refresh) = attempts++ == 0; });
+    sync->EnableProcessing();
+    auto reset_sync = folly::makeGuard([&] {
+        sync->DisableProcessing();
+        sync->ClearCallBack(refresh_point);
+    });
+
+    budget_.SetCapacitySlots(2);
+    budget_.Acquire({0, 2}, LoadAdmissionPriority::High);
+    budget_.SetCapacitySlots(1);
+    auto waiting = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High);
+    ASSERT_FALSE(waiting.isReady());
+
+    ASSERT_NO_THROW(budget_.Release({0, 2}));
+    ASSERT_TRUE(waiting.isReady());
+    auto lease = folly::coro::blockingWait(std::move(waiting));
+    EXPECT_EQ(attempts, 1);
+    lease.Release();
+    EXPECT_EQ(attempts, 2);
+    ASSERT_TRUE(budget_.TryAcquire({0, 1}, LoadAdmissionPriority::High));
+    budget_.Release({0, 1});
+}
+#endif
 
 TEST_F(LoadAdmissionControllerAsyncTest, MetricsExposeReservationsAndCapacity) {
     budget_.SetCapacityBytes(10);

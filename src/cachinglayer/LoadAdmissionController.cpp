@@ -16,7 +16,10 @@
 
 #include "cachinglayer/LoadAdmissionController.h"
 
+#include <glog/raw_logging.h>
+
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 #include "cachinglayer/LoadAdmissionMetrics.h"
@@ -24,6 +27,7 @@
 #include "common/EasyAssert.h"
 #include "folly/OperationCancelled.h"
 #include "log/Log.h"
+#include "syncpoint/sync_point.h"
 
 namespace milvus::cachinglayer {
 
@@ -311,7 +315,7 @@ LoadAdmissionController::SetCapacitySlots(const size_t slots) {
 }
 
 void
-LoadAdmissionController::RefreshSlotPolicy() {
+LoadAdmissionController::RefreshSlotPolicy() noexcept try {
     std::lock_guard update_lock(capacity_update_mutex_);
     size_t slots;
     {
@@ -321,10 +325,21 @@ LoadAdmissionController::RefreshSlotPolicy() {
         }
         slots = capacity_slots_;
     }
+#ifdef ENABLE_SYNCPOINT
+    bool fail_refresh = false;
+    TEST_SYNC_POINT_CALLBACK("LoadAdmissionController::RefreshSlotPolicy", &fail_refresh);
+    if (fail_refresh) {
+        ThrowInfo(ErrorCode::UnexpectedError, "Injected slot policy refresh failure");
+    }
+#endif
     if (UpdateLoadOverheadControllers(slots)) {
         std::lock_guard lock(mu_);
         slot_policy_update_pending_ = false;
     }
+} catch (const std::exception& error) {
+    RAW_LOG(ERROR, "Failed to refresh load overhead slot policy: %s", error.what());
+} catch (...) {
+    RAW_LOG(ERROR, "Failed to refresh load overhead slot policy: unknown exception");
 }
 
 bool

@@ -185,9 +185,10 @@ class LoadAdmissionController {
     [[nodiscard]] static bool
     ConfigureOverheadGroups(size_t slots, size_t memory_budget_bytes);
 
-    // Finishes a deferred policy reduction once inflight slots fit the limit.
+    // Retries a deferred policy reduction once inflight slots fit the limit.
+    // On failure, leave the reduction pending so admission can still complete.
     void
-    RefreshSlotPolicy();
+    RefreshSlotPolicy() noexcept;
 
     // Methods suffixed with Locked require mu_ to be held by the caller.
     [[nodiscard]] size_t
