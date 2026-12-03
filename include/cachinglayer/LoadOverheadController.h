@@ -24,10 +24,7 @@
 
 namespace milvus::cachinglayer {
 
-// Reconfigures both dimensions for a quiescent load-mode transition. Rejected
-// policies leave both controllers unchanged; callers publish the mode afterward.
-bool
-ConfigureLoadOverheadControllers(size_t slots, size_t memory_budget_bytes);
+class LoadAdmissionController;
 
 template <cachinglayer::LoadingOverheadDimension Dimension>
 class LoadOverheadController {
@@ -51,7 +48,7 @@ class LoadOverheadController {
     UpdateConcurrencyLimit(size_t slots);
 
  private:
-    friend bool ConfigureLoadOverheadControllers(size_t, size_t);
+    friend class LoadAdmissionController;
 
     LoadOverheadController() = default;
 

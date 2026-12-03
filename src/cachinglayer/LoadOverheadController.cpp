@@ -18,6 +18,7 @@
 
 #include <limits>
 
+#include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/Manager.h"
 #include "common/EasyAssert.h"
 #include "log/Log.h"
@@ -130,7 +131,7 @@ LoadOverheadController<Dimension>::UpdateConcurrencyLimit(const size_t slots) {
 }
 
 bool
-ConfigureLoadOverheadControllers(size_t slots, size_t memory_budget_bytes) {
+LoadAdmissionController::ConfigureOverheadGroups(size_t slots, size_t memory_budget_bytes) {
     AssertInfo(memory_budget_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()),
                "Load memory budget bytes exceed the loading-overhead policy range");
     auto& memory = LoadMemoryOverheadController::GetInstance();

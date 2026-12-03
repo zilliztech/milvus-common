@@ -261,6 +261,7 @@ LoadAdmissionController::SetCapacityBytes(const size_t bytes) {
             resolution = TakeAdmittedLocked();
         }
         if (use_admission_limits_for_overhead_ && !expanding) {
+            // Byte-budget changes are rare, so publish reductions while admitted bytes drain.
             overhead_controller.UpdateBudgetBytes(bytes);
         }
     }
@@ -331,7 +332,7 @@ LoadAdmissionController::ConfigureOverhead(bool use_admission_limits, size_t exe
     std::lock_guard update_lock(capacity_update_mutex_);
     const auto slots = use_admission_limits ? CapacitySlots() : executor_slots;
     const auto bytes = use_admission_limits ? CapacityBytes() : 0;
-    if (!ConfigureLoadOverheadControllers(slots, bytes)) {
+    if (!ConfigureOverheadGroups(slots, bytes)) {
         return false;
     }
     use_admission_limits_for_overhead_ = use_admission_limits;

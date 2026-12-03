@@ -572,6 +572,8 @@ No pending old policy or generation is retained. The first release after tighten
 
 When the shared `LoadAdmissionController` limits slot-based loading, it restricts new work immediately and keeps the Group policy large enough to cover already admitted slots. It updates the policy to the configured slot limit once enough work drains. This deferral belongs to the controller; Group reconciliation still follows the reserve and release rules above.
 
+Byte-budget reductions follow the immediate policy update described above by design. Live changes to this budget are rare, so the next Group release can reconcile to the new byte limit while previously admitted work still holds more bytes.
+
 ### 8.4 Update Semantics Table
 
 | Change | External ordering | Immediate Group effect | DList reconciliation |

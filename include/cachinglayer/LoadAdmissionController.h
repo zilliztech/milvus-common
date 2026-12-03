@@ -181,6 +181,10 @@ class LoadAdmissionController {
 
     LoadAdmissionController() = default;
 
+    // Applies both group policies for a quiescent mode transition.
+    [[nodiscard]] static bool
+    ConfigureOverheadGroups(size_t slots, size_t memory_budget_bytes);
+
     // Finishes a deferred policy reduction once inflight slots fit the limit.
     void
     RefreshSlotPolicy();
