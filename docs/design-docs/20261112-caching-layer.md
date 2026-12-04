@@ -55,6 +55,11 @@ Replacing strong ownership with `weak_ptr` changes cleanup responsibilities. If 
 - `private_overhead`: temporary peak resources reserved independently for each request.
 - `shared_overhead`: temporary resources whose entire lifetime is covered by an external shared runtime limiter.
 
+A Translator implementing `AsyncLoadingEstimator` can await independently
+admitted dependencies before the slot reserves resources for the current batch.
+The dependency graph must be acyclic. Re-estimation after a bonus-cell retry
+uses the same interface.
+
 Estimates must conservatively cover the interval from successful reservation until loading completes or fails, including actual batch concurrency. Final object size alone is not a loading-peak estimate. Temporary batch peaks need not be additive, so a reduced request must be re-estimated. Accounting actual resident usage with `CellByteSize()` does not repair a memory peak that already exceeded the estimate.
 
 Only shared overhead is eligible for Group aggregation. A Group reflects an external Budget or executor limit; it does not enforce that limit itself. Buffers retained while queued or after worker completion are not necessarily bounded by worker count. See [Loading Overhead Management and Accounting](20260723-loading-overhead-management-and-accounting.md) for policies, binding, rollback, and runtime updates.

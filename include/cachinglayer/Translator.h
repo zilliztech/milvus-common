@@ -64,6 +64,25 @@ struct Meta {
     }
 };
 
+/** @brief Optional cold-load dependency estimation without changing Translator's vtable. */
+class AsyncLoadingEstimator {
+ public:
+    /**
+     * @brief Estimate a cold load after awaiting independently admitted dependencies.
+     * @param ctx Borrowed until completion; may be null.
+     * @param cids Borrowed requested batch; may be retried without bonus cells.
+     * @note No resources for this batch are reserved while awaiting this method.
+     * Do not load this batch's payload here or introduce cyclic cache dependencies.
+     * Overrides must support concurrent batches, drain issued work on failure, and
+     * keep the estimate valid through get_cells_async completion. Warmup uses the
+     * same path. A translator without this interface retains synchronous estimation.
+     */
+    virtual folly::coro::Task<LoadingResourceUsage>
+    estimated_loading_usage_async(OpContext* ctx, const std::vector<cid_t>& cids) const = 0;
+
+    virtual ~AsyncLoadingEstimator() = default;
+};
+
 template <typename CellT>
 class Translator {
  public:

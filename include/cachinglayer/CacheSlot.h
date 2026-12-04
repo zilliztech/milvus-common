@@ -593,10 +593,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
 
-        auto run_load_internal = [&]() -> folly::coro::Task<void> {
+        auto check_cancelled = [ctx] {
             if (ctx && ctx->cancellation_token.isCancellationRequested()) {
                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
             }
+        };
+        auto run_load_internal = [&]() -> folly::coro::Task<void> {
+            check_cancelled();
             start = std::chrono::steady_clock::now();
             auto results = co_await translator_->get_cells_async(ctx, loading_cids);
             auto latency =
@@ -617,7 +620,15 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
         const auto essential_count = loading_cids.size();
         loading_cids.insert(loading_cids.end(), bonus_cids.begin(), bonus_cids.end());
-        auto usage = translator_->estimated_loading_usage(loading_cids);
+        check_cancelled();
+        const auto* async_estimator = dynamic_cast<const AsyncLoadingEstimator*>(translator_.get());
+        LoadingResourceUsage usage;
+        if (async_estimator) {
+            usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
+        } else {
+            usage = translator_->estimated_loading_usage(loading_cids);
+        }
+        check_cancelled();
 
         // Zero-resource cells are charged by set_cell() after loading.
         if (!usage.resident.AnyGTZero() && !usage.private_overhead.AnyGTZero() && !usage.shared_overhead.AnyGTZero()) {
@@ -667,7 +678,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 "essential loading resource");
             loading_cids.resize(essential_count);
             // Batch peaks need not be additive, so estimate the actual retry request.
-            usage = translator_->estimated_loading_usage(loading_cids);
+            check_cancelled();
+            if (async_estimator) {
+                usage = co_await async_estimator->estimated_loading_usage_async(ctx, loading_cids);
+            } else {
+                usage = translator_->estimated_loading_usage(loading_cids);
+            }
+            check_cancelled();
             reservation =
                 co_await dlist_->ReserveLoadingResourceWithTimeout(usage, loadingOverheadConfig(), timeout, ctx);
             actual_dlist_reserve = reservation.reserved;
