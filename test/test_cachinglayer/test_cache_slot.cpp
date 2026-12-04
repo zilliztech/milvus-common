@@ -517,6 +517,75 @@ TEST_F(CacheSlotTest, Initialization) {
     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
 }
 
+TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
+    cache_slot_->PinCellsDirect(nullptr, {10, 20});
+    const auto loads = translator_->GetCellsCallCount();
+    milvus::OpContext ctx;
+    {
+        auto ready = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
+        EXPECT_TRUE(ready.isReady());
+        EXPECT_FALSE(cache_slot_->ManualEvict(0));
+        EXPECT_FALSE(cache_slot_->ManualEvict(1));
+        EXPECT_EQ(translator_->GetCellsCallCount(), loads);
+        EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
+        EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
+    }
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(1));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, LoadedFutureOwnsSlotUntilAccessorIsReleased) {
+    cache_slot_->PinCellsDirect(nullptr, {10});
+    std::weak_ptr<CacheSlot<TestCell>> weak = cache_slot_;
+    auto ready = cache_slot_->PinCells(nullptr, {10});
+    ASSERT_TRUE(ready.isReady());
+    cache_slot_.reset();
+    EXPECT_FALSE(weak.expired());
+    auto cells = std::move(ready).get();
+    EXPECT_EQ(cells->get_cell_of(10)->data, 0);
+    cells.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, MixedFutureRemainsLazyAndDroppedPinsDoNotBlockRetry) {
+    // Exercise a miss before and after a hit, independent of resolved-ID iteration order.
+    for (cid_t missing : {0, 1}) {
+        cache_slot_->PinCellsDirect(nullptr, {10, 20});
+        ASSERT_TRUE(cache_slot_->ManualEvict(missing));
+        const auto loads = translator_->GetCellsCallCount();
+        {
+            auto deferred = cache_slot_->PinCells(nullptr, {10, 20});
+            EXPECT_FALSE(deferred.isReady());
+            EXPECT_EQ(translator_->GetCellsCallCount(), loads);
+            EXPECT_TRUE(cache_slot_->ManualEvict(1 - missing));
+            EXPECT_FALSE(cache_slot_->IsCached(missing));
+        }
+        auto cells = folly::coro::blockingWait(cache_slot_->PinCells(nullptr, {10, 20}));
+        EXPECT_EQ(cells->get_cell_of(10)->data, 0);
+        EXPECT_EQ(cells->get_cell_of(20)->data, 10);
+        EXPECT_EQ(translator_->GetCellsCallCount(), loads + 1);
+    }
+}
+
+TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
+    cache_slot_->PinCellsDirect(nullptr, {10, 20});
+    translator_->SetCellsStorageBytesThrowOnCid(1);
+    milvus::OpContext ctx;
+    auto failed = cache_slot_->PinCells(&ctx, {10, 20});
+    ASSERT_TRUE(failed.isReady());
+    EXPECT_THROW(std::move(failed).get(), std::runtime_error);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(1));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    translator_->SetCellsStorageBytesThrowOnCid(-1);
+    auto cells = folly::coro::blockingWait(cache_slot_->PinCells(&ctx, {10, 20}));
+    EXPECT_EQ(cells->get_cell_of(20)->data, 10);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
+}
+
 #ifdef __linux__
 TEST_F(CacheSlotTest, LoadTaskAllocationFailureAllowsRetry) {
     // Sweep coroutine-frame failures through direct, co_await and synchronous Future callers.

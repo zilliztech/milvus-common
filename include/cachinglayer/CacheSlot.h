@@ -192,7 +192,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     }
 
     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
-    /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
+    /// Loaded cells return ready pins; missing cells load only when the future is driven.
+    /// ctx is borrowed until completion.
     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
     PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
         if (skip_pin_.load(std::memory_order_acquire)) {
@@ -201,7 +202,11 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
         return folly::makeSemiFutureWith([&] {
             RecordAccessEvent();
-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
+            auto cids = ResolveCellIds(uids);
+            if (auto pins = TryPinLoadedCells(ctx, cids)) {
+                return folly::makeSemiFuture(std::move(pins));
+            }
+            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids), loading_timeout_).semi();
         });
     }
 
@@ -328,6 +333,34 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
  private:
     friend class CellAccessor<CellT>;
+
+    // Pin loaded cells under their eviction locks, or release partial pins on a miss.
+    std::shared_ptr<CellAccessor<CellT>>
+    TryPinLoadedCells(OpContext* ctx, const std::vector<cid_t>& cids) {
+        for (const auto cid : cids) {
+            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
+                ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
+                          translator_->key());
+            }
+        }
+        std::vector<internal::ListNode::NodePin> pins;
+        pins.reserve(cids.size());
+        for (const auto cid : cids) {
+            auto pin = cells_[cid]->try_pin_loaded();
+            if (!pin) {
+                return nullptr;
+            }
+            pins.push_back(std::move(*pin));
+        }
+        for (const auto cid : cids) {
+            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
+                .Increment(cells_[cid]->local_storage_bytes());
+        }
+        if (ctx && storage_usage_tracking_enabled_) {
+            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
+        }
+        return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(pins));
+    }
 
     // Normalize borrowed UIDs before creating a task so it only retains unique cell IDs.
     [[nodiscard]] std::vector<cid_t>

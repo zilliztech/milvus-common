@@ -72,6 +72,11 @@ class ListNode {
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
+    // Atomically pin loaded data against eviction; a miss neither starts nor joins a load.
+    // The caller keeps this node alive until the returned pin is released.
+    std::optional<NodePin>
+    try_pin_loaded();
+
     const ResourceUsage&
     loaded_size() const;
 
@@ -217,6 +222,10 @@ class ListNode {
 
     void
     unpin();
+
+    // Requires mtx_ and LOADED/CACHED state; freezes the first pin against eviction.
+    NodePin
+    pin_loaded();
 
     // must be called under the lock of mtx_.
     void
