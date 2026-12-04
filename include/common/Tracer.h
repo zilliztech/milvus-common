@@ -64,8 +64,15 @@ struct OwnedTraceContext {
         if (ctx.traceID == nullptr || ctx.spanID == nullptr) {
             return;
         }
-        const auto source_trace_id = opentelemetry::trace::TraceId({ctx.traceID, opentelemetry::trace::TraceId::kSize});
-        const auto source_span_id = opentelemetry::trace::SpanId({ctx.spanID, opentelemetry::trace::SpanId::kSize});
+        // Construct the span explicitly: with OPENTELEMETRY_STL_VERSION (conanfiles
+        // #232 ABI fix) opentelemetry::nostd::span aliases std::span, whose fixed-extent
+        // (ptr, count) constructor is explicit, so a brace-init list no longer converts.
+        const auto source_trace_id = opentelemetry::trace::TraceId(
+            opentelemetry::nostd::span<const uint8_t, opentelemetry::trace::TraceId::kSize>(
+                ctx.traceID, opentelemetry::trace::TraceId::kSize));
+        const auto source_span_id =
+            opentelemetry::trace::SpanId(opentelemetry::nostd::span<const uint8_t, opentelemetry::trace::SpanId::kSize>(
+                ctx.spanID, opentelemetry::trace::SpanId::kSize));
         if (!source_trace_id.IsValid() || !source_span_id.IsValid()) {
             return;
         }
