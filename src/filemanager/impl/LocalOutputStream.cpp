@@ -58,6 +58,9 @@ LocalOutputStream::Close() {
 
 size_t
 LocalOutputStream::Write(int fd, size_t size) {
+    if (size > 0 && (!stream_.is_open() || !stream_)) {
+        throw SegcoreError(FileWriteFailed, "Output stream is closed or failed: " + filename_);
+    }
     size_t buffer_size = std::min(size, static_cast<size_t>(4096));
     std::vector<char> buffer(buffer_size);
 
@@ -75,7 +78,10 @@ LocalOutputStream::Write(int fd, size_t size) {
                                                    (read_size == 0 ? " reached EOF during copy" : " failed"));
         }
         const auto count = static_cast<size_t>(read_size);
-        Write(buffer.data(), count);
+        stream_.write(buffer.data(), static_cast<std::streamsize>(count));
+        if (!stream_) {
+            throw SegcoreError(FileWriteFailed, "Failed to write output file: " + filename_);
+        }
         total_write_size += count;
         remain_size -= count;
     }

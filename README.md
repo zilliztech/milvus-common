@@ -8,9 +8,6 @@ Milvus Common is a core component library that serves as a bridge between Milvus
 
 ### Caching Layer
 
-[Already-loaded cache pins](docs/cache-warm-pin.md) describes immediate pin
-results, cold-load behavior and verification limits.
-
 ### Common Utilities
 - `Monitor`: Metrics collection and monitoring
 

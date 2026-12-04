@@ -163,6 +163,12 @@ TEST_F(StreamTest, LocalOutputStream_TypedOpenAndClosedFailures) {
     EXPECT_NO_THROW(out.Close());
     ExpectStreamError([&] { out.Tell(); }, FileWriteFailed);
     ExpectStreamError([&] { out.Write("x", 1); }, FileWriteFailed);
+    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(input);
+    ASSERT_EQ(std::fwrite("x", 1, 1, input.get()), 1);
+    std::rewind(input.get());
+    ExpectStreamError([&] { out.Write(fileno(input.get()), 1); }, FileWriteFailed);
+    EXPECT_EQ(::lseek(fileno(input.get()), 0, SEEK_CUR), 0);
 }
 
 TEST_F(StreamTest, LocalOutputStream_ReadFailureAndOversizedWrite) {
