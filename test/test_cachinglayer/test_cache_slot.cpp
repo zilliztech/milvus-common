@@ -3679,3 +3679,66 @@ TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
     EXPECT_TRUE(dlist->UpdateMaxLimit({30, 0}));
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
 }
+
+// Pinning another cell must let the caller choose resource waiting without changing the slot default.
+class CacheSlotAdmissionTimeoutTest : public ::testing::Test {
+ protected:
+    void
+    Check(std::chrono::milliseconds slot_timeout, std::optional<std::chrono::milliseconds> override_timeout,
+          bool expect_wait) {
+        const ResourceUsage capacity{100, 0};
+        auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 60}, {1, 60}},
+                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
+                                                           "admission_timeout", StorageType::MEMORY);
+        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                          slot_timeout, std::chrono::milliseconds(0));
+        auto held = slot->PinOneCellDirect(nullptr, 0);
+        auto pending = std::async(std::launch::async, [&] {
+            try {
+                auto pin = SemiInlineGet(slot->PinCells(nullptr, {1}, override_timeout));
+                return pin->get_cell_of(1)->cid == 1;
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), milvus::InsufficientResource);
+                return false;
+            }
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (DListTestFriend::get_waiting_request_count(*dlist) == 0 &&
+               pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool queued = DListTestFriend::get_waiting_request_count(*dlist) != 0;
+        const bool completed = pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        // Release on both success and failure so a broken override cannot hang the test.
+        held.reset();
+        (void)slot->ManualEvict(0);
+        EXPECT_EQ(queued, expect_wait);
+        EXPECT_EQ(completed, !expect_wait);
+        EXPECT_EQ(pending.get(), expect_wait);
+        EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 0);
+        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+        auto retry = SemiInlineGet(slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0)));
+        EXPECT_EQ(retry->get_cell_of(1)->cid, 1);
+        auto warm = slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0));
+        EXPECT_TRUE(warm.isReady());
+        EXPECT_FALSE(slot->ManualEvict(1));
+        retry.reset();
+        warm = folly::SemiFuture<std::shared_ptr<CellAccessor<TestCell>>>::makeEmpty();
+        EXPECT_TRUE(slot->ManualEvict(1));
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+    }
+};
+
+TEST_F(CacheSlotAdmissionTimeoutTest, ZeroOverrideRejectsInsteadOfWaiting) {
+    Check(std::chrono::milliseconds(-1), std::chrono::milliseconds(0), false);
+}
+
+TEST_F(CacheSlotAdmissionTimeoutTest, PositiveOverrideWaitsDespiteZeroDefault) {
+    Check(std::chrono::milliseconds(0), std::chrono::milliseconds(5000), true);
+}
+
+TEST_F(CacheSlotAdmissionTimeoutTest, OmittedOverridePreservesInfiniteWait) {
+    Check(std::chrono::milliseconds(-1), std::nullopt, true);
+}
