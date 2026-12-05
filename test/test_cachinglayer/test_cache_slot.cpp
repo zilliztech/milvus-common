@@ -11,6 +11,7 @@
 #include <chrono>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -57,6 +58,12 @@ struct TestCell {
     int data;
     cid_t cid;
     ResourceUsage size;
+    bool release_allowed = true;
+
+    bool
+    TryRelease() noexcept {
+        return release_allowed;
+    }
 
     TestCell(int d, cid_t id, ResourceUsage s) : data(d), cid(id), size(s) {
     }
@@ -267,7 +274,7 @@ class MockTranslator : public Translator<TestCell> {
     bool for_concurrent_test_ = false;
 };
 
-class BatchEstimateTranslator : public MockTranslator {
+class BatchEstimateTranslator : public MockTranslator, public AsyncLoadingEstimator {
  public:
     BatchEstimateTranslator()
         : MockTranslator({{0, 10}, {1, 20}, {2, 100}}, {{0, 0}, {1, 1}, {2, 2}}, "batch_estimate",
@@ -286,6 +293,13 @@ class BatchEstimateTranslator : public MockTranslator {
         return usage;
     }
 
+    folly::coro::Task<LoadingResourceUsage>
+    estimated_loading_usage_async(milvus::OpContext*, const std::vector<cid_t>& cids) const override {
+        async_estimated_batches.push_back(cids);
+        co_return estimated_loading_usage(cids);
+    }
+
+    mutable std::vector<std::vector<cid_t>> async_estimated_batches;
     mutable std::vector<std::vector<cid_t>> estimated_batches;
 };
 
@@ -331,6 +345,7 @@ TEST_F(CacheSlotBatchEstimateTest, ReestimatesEssentialBatchAfterBonusReservatio
         [&] { EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), (ResourceUsage{70, 10})); });
     auto cell = slot->PinOneCellDirect(nullptr, 0);
     EXPECT_EQ(translator->estimated_batches, (std::vector<std::vector<cid_t>>{{0, 2}, {0}}));
+    EXPECT_EQ(translator->async_estimated_batches, translator->estimated_batches);
     EXPECT_EQ(translator->GetRequestedCids(), (std::vector<std::vector<cid_t>>{{0}}));
     EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{10, 0}));
@@ -478,8 +493,149 @@ class CacheSlotTest : public ::testing::Test {
     }
 };
 
+TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
+    using Slot = CacheSlot<TestCell>;
+    const auto metadata = cache_slot_->MetadataBytes();
+    EXPECT_GT(metadata, sizeof(Slot) + NUM_UNIQUE_CIDS * sizeof(ListNode));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    {
+        auto pins = cache_slot_->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
+        EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
+    }
+    EXPECT_TRUE(cache_slot_->ManualEvictAll());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
+}
+
+TEST_F(CacheSlotTest, MetadataBytesIncludeTranslatorWithoutChargingPayloadBudget) {
+    class MetadataTranslator : public MockTranslator {
+     public:
+        using MockTranslator::MockTranslator;
+
+        uint64_t
+        metadata_bytes() const noexcept override {
+            return sizeof(*this) + extra_metadata.capacity();
+        }
+
+        std::vector<char> extra_metadata = std::vector<char>(4096);
+    };
+    auto translator =
+        std::make_unique<MetadataTranslator>(cell_sizes_, uid_to_cid_map_, "metadata", StorageType::MEMORY);
+    const auto translator_bytes = translator->metadata_bytes();
+    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist_.get(), true, true, false,
+                                                      std::chrono::milliseconds(100000), std::chrono::milliseconds(0));
+    EXPECT_EQ(translator_->metadata_bytes(), 0);
+    const auto expected = cache_slot_->MetadataBytes() + translator_bytes;
+    EXPECT_EQ(slot->MetadataBytes(), expected);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    {
+        auto pins = slot->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
+        EXPECT_EQ(slot->MetadataBytes(), expected);
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
+    }
+    EXPECT_TRUE(slot->ManualEvictAll());
+    EXPECT_EQ(slot->MetadataBytes(), expected);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, MetadataBytesSupportEmptySlot) {
+    using Slot = CacheSlot<TestCell>;
+    auto empty = std::make_shared<Slot>(
+        std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{},
+                                         std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
+        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+    EXPECT_EQ(empty->MetadataBytes(), sizeof(Slot));
+}
+
+TEST_F(CacheSlotTest, MetadataBytesSaturateWhenTranslatorReportsMaximum) {
+    class SaturatedTranslator : public MockTranslator {
+     public:
+        using MockTranslator::MockTranslator;
+
+        uint64_t
+        metadata_bytes() const noexcept override {
+            return std::numeric_limits<uint64_t>::max();
+        }
+    };
+    auto slot = std::make_shared<CacheSlot<TestCell>>(
+        std::make_unique<SaturatedTranslator>(cell_sizes_, uid_to_cid_map_, "saturated", StorageType::MEMORY),
+        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+    EXPECT_EQ(slot->MetadataBytes(), std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
 TEST_F(CacheSlotTest, Initialization) {
     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
+}
+
+TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
+    cache_slot_->PinCellsDirect(nullptr, {10, 20});
+    const auto loads = translator_->GetCellsCallCount();
+    milvus::OpContext ctx;
+    {
+        auto ready = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
+        EXPECT_TRUE(ready.isReady());
+        EXPECT_FALSE(cache_slot_->ManualEvict(0));
+        EXPECT_FALSE(cache_slot_->ManualEvict(1));
+        EXPECT_EQ(translator_->GetCellsCallCount(), loads);
+        EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
+        EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
+    }
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(1));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, LoadedFutureOwnsSlotUntilAccessorIsReleased) {
+    cache_slot_->PinCellsDirect(nullptr, {10});
+    std::weak_ptr<CacheSlot<TestCell>> weak = cache_slot_;
+    auto ready = cache_slot_->PinCells(nullptr, {10});
+    ASSERT_TRUE(ready.isReady());
+    cache_slot_.reset();
+    EXPECT_FALSE(weak.expired());
+    auto cells = std::move(ready).get();
+    EXPECT_EQ(cells->get_cell_of(10)->data, 0);
+    cells.reset();
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
+TEST_F(CacheSlotTest, MixedFutureRemainsLazyAndDroppedPinsDoNotBlockRetry) {
+    // Exercise a miss before and after a hit, independent of resolved-ID iteration order.
+    for (cid_t missing : {0, 1}) {
+        cache_slot_->PinCellsDirect(nullptr, {10, 20});
+        ASSERT_TRUE(cache_slot_->ManualEvict(missing));
+        const auto loads = translator_->GetCellsCallCount();
+        {
+            auto deferred = cache_slot_->PinCells(nullptr, {10, 20});
+            EXPECT_FALSE(deferred.isReady());
+            EXPECT_EQ(translator_->GetCellsCallCount(), loads);
+            EXPECT_TRUE(cache_slot_->ManualEvict(1 - missing));
+            EXPECT_FALSE(cache_slot_->IsCached(missing));
+        }
+        auto cells = folly::coro::blockingWait(cache_slot_->PinCells(nullptr, {10, 20}));
+        EXPECT_EQ(cells->get_cell_of(10)->data, 0);
+        EXPECT_EQ(cells->get_cell_of(20)->data, 10);
+        EXPECT_EQ(translator_->GetCellsCallCount(), loads + 1);
+    }
+}
+
+TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
+    cache_slot_->PinCellsDirect(nullptr, {10, 20});
+    translator_->SetCellsStorageBytesThrowOnCid(1);
+    milvus::OpContext ctx;
+    auto failed = cache_slot_->PinCells(&ctx, {10, 20});
+    ASSERT_TRUE(failed.isReady());
+    EXPECT_THROW(std::move(failed).get(), std::runtime_error);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
+    EXPECT_TRUE(cache_slot_->ManualEvict(0));
+    EXPECT_TRUE(cache_slot_->ManualEvict(1));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    translator_->SetCellsStorageBytesThrowOnCid(-1);
+    auto cells = folly::coro::blockingWait(cache_slot_->PinCells(&ctx, {10, 20}));
+    EXPECT_EQ(cells->get_cell_of(20)->data, 10);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 200);
 }
 
 #ifdef __linux__
@@ -595,6 +751,88 @@ class CoroutineCacheTest : public ::testing::Test {
                                                      true, true, std::chrono::seconds(5), std::chrono::seconds(5));
     }
 };
+
+TEST_F(CoroutineCacheTest, AsyncEstimatePrecedesAdmissionAndCanRetry) {
+    class EstimatingTranslator : public MockTranslator, public AsyncLoadingEstimator {
+     public:
+        EstimatingTranslator(std::shared_ptr<CacheLoadGate> gate, DList* list)
+            : MockTranslator({{0, 100}}, {{0, 0}}, "async_estimate", StorageType::MEMORY),
+              gate(std::move(gate)),
+              list(list) {
+        }
+
+        folly::coro::Task<LoadingResourceUsage>
+        estimated_loading_usage_async(milvus::OpContext* ctx, const std::vector<cid_t>& cids) const override {
+            EXPECT_EQ(ctx->runtime_load_priority, 1);
+            EXPECT_EQ(cids, (std::vector<cid_t>{0}));
+            if (gate->calls.fetch_add(1) == 0)
+                gate->entered.set_value();
+            co_await gate->finish;
+            if (gate->fail)
+                throw std::runtime_error("estimate dependency failed");
+            co_return LoadingResourceUsage{{100, 0}, {300, 0}, {}};
+        }
+
+        std::vector<std::pair<cid_t, std::unique_ptr<TestCell>>>
+        get_cells(milvus::OpContext* ctx, const std::vector<cid_t>& cids) override {
+            ++loads;
+            EXPECT_EQ(DListTestFriend::get_loading_memory(*list), (ResourceUsage{400, 0}));
+            return MockTranslator::get_cells(ctx, cids);
+        }
+
+        std::shared_ptr<CacheLoadGate> gate;
+        DList* list;
+        std::atomic<int> loads{0};
+    };
+    for (const int outcome : {0, 1, 2}) {
+        SCOPED_TRACE(outcome);
+        auto gate = std::make_shared<CacheLoadGate>();
+        gate->fail = outcome == 1;
+        auto translator = std::make_unique<EstimatingTranslator>(gate, dlist.get());
+        auto* observed = translator.get();
+        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, true,
+                                                          std::chrono::seconds(5), std::chrono::seconds(5));
+        folly::CancellationSource cancellation;
+        milvus::OpContext ctx(cancellation.getToken());
+        ctx.runtime_load_priority = 1;
+        folly::CPUThreadPoolExecutor executor(1);
+        auto unblock = folly::makeGuard([gate] { gate->finish.post(); });
+        auto pending =
+            folly::coro::co_withExecutor(folly::getKeepAliveToken(&executor), AwaitPin(slot->PinCells(&ctx, {0})))
+                .start();
+        ASSERT_EQ(gate->started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        ExpectExecutorProgress(executor);
+        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+        EXPECT_EQ(observed->loads, 0);
+        if (outcome == 2)
+            cancellation.requestCancellation();
+        gate->finish.post();
+        if (outcome == 0) {
+            auto pin = std::move(pending).get();
+            EXPECT_NE(pin->get_cell_of(0), nullptr);
+        } else {
+            if (outcome == 1) {
+                EXPECT_THROW(std::move(pending).get(), std::runtime_error);
+            } else {
+                try {
+                    std::move(pending).get();
+                    FAIL() << "cancelled estimate must not load";
+                } catch (const milvus::SegcoreError& error) {
+                    EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+                }
+            }
+            EXPECT_EQ(observed->loads, 0);
+            EXPECT_FALSE(slot->IsCached(0));
+            gate->fail = false;
+            ctx.cancellation_token = {};
+            EXPECT_NE(folly::coro::blockingWait(slot->PinCells(&ctx, {0})), nullptr);
+            EXPECT_EQ(gate->calls, 2);
+        }
+        EXPECT_EQ(observed->loads, 1);
+        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+        EXPECT_TRUE(slot->ManualEvict(0));
+    }
+}
 
 TEST_F(CoroutineCacheTest, LegacyTranslatorAsyncFallbackBorrowsInputs) {
     class LegacyTranslator : public MockTranslator {
@@ -1018,15 +1256,18 @@ TEST_F(CoroutineCacheTest, NodeReleaseAllowsInlineReservationReentry) {
         auto release = folly::makeGuard([&] { dlist->ReleaseLoadingResource({3996, 0}); });
         auto pending = dlist->ReserveLoadingResourceWithTimeout({100, 0}, std::chrono::milliseconds(-1))
                            .via(&folly::InlineExecutor::instance())
-                           .thenValue([&](bool success) {
+                           .thenValue([&, weak_slot = std::weak_ptr<CacheSlot<TestCell>>(slot)](bool success) {
                                EXPECT_TRUE(success);
-                               EXPECT_FALSE(slot->IsCached(0));
+                               if (auto retained = weak_slot.lock()) {
+                                   EXPECT_FALSE(retained->IsCached(0));
+                               }
                                dlist->ReleaseLoadingResource({100, 0});
                            });
         ASSERT_FALSE(pending.isReady());
         pin.reset();
         if (!evictable) {
-            EXPECT_TRUE(slot->ManualEvict(0));
+            EXPECT_FALSE(slot->ManualEvict(0));
+            slot.reset();
         }
         pending.wait(std::chrono::seconds(2));
         ASSERT_TRUE(pending.isReady());
@@ -3496,5 +3737,179 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
         ASSERT_NE(borrowed, nullptr);
         auto accessor = cache_slot->PinOneCellDirect(nullptr, uid);
         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
+        EXPECT_FALSE(cache_slot->ManualEvict(uid));
+        EXPECT_FALSE(cache_slot->ManualEvictAll());
+        EXPECT_EQ(cache_slot->TryBorrowCell(uid), borrowed);
+        ASSERT_NE(accessor->get_cell_of(uid), nullptr);
+        EXPECT_EQ(accessor->get_cell_of(uid)->cid, uid);
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{200, 0}));
     }
+}
+
+class CacheSlotReleaseTest : public ::testing::Test {
+ protected:
+    void
+    SetUp() override {
+        const ResourceUsage capacity{100, 0};
+        dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 40}, {1, 40}},
+                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
+                                                           "release_failure", StorageType::MEMORY);
+        slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                     std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+        auto first = slot->PinOneCellDirect(nullptr, 0);
+        cells[0] = first->get_cell_of(0);
+        first.reset();
+        auto second = slot->PinOneCellDirect(nullptr, 1);
+        cells[1] = second->get_cell_of(1);
+    }
+    bool
+    Reserve(int64_t bytes) {
+        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({bytes, 0}, std::chrono::milliseconds(0)));
+    }
+    std::shared_ptr<DList> dlist;
+    std::shared_ptr<CacheSlot<TestCell>> slot;
+    TestCell* cells[2];
+};
+
+TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
+    cells[0]->release_allowed = false;
+    ASSERT_FALSE(slot->ManualEvict(0));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
+    auto pin = slot->PinOneCellDirect(nullptr, 0);
+    EXPECT_EQ(pin->get_cell_of(0), cells[0]);
+    cells[0]->release_allowed = true;
+    pin.reset();
+    EXPECT_TRUE(slot->ManualEvict(0));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+}
+
+TEST_F(CacheSlotReleaseTest, AutomaticFailureCannotAdmitUnreclaimedBytes) {
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    EXPECT_FALSE(Reserve(80));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CacheSlotReleaseTest, PartialReclamationStillChecksAdmissionLimit) {
+    cells[0]->release_allowed = false;
+    ASSERT_FALSE(Reserve(90));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+    cells[0]->release_allowed = true;
+    ASSERT_TRUE(Reserve(90));
+    dlist->ReleaseLoadingResource({90, 0});
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
+    cells[0]->release_allowed = false;
+    ASSERT_TRUE(Reserve(50));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
+    dlist->ReleaseLoadingResource({50, 0});
+}
+
+TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
+    cells[0]->release_allowed = false;
+    dlist->UpdateLowWatermark({0, 0});
+    dlist->UpdateHighWatermark({0, 0});
+    ASSERT_FALSE(dlist->UpdateMaxLimit({30, 0}));
+    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    cells[0]->release_allowed = true;
+    EXPECT_TRUE(dlist->UpdateMaxLimit({30, 0}));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CacheSlotReleaseTest, FailedLimitDecreaseWakesWaitersAfterPartialReclamation) {
+    dlist->UpdateLowWatermark({0, 0});
+    dlist->UpdateHighWatermark({0, 0});
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    auto pending = std::async(std::launch::async, [&] {
+        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({50, 0}, std::chrono::seconds(3)));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (DListTestFriend::get_waiting_request_count(*dlist) == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 1);
+    {
+        auto lock = DListTestFriend::test_lock_list(dlist.get());
+        cells[1]->release_allowed = true;
+    }
+    EXPECT_FALSE(dlist->UpdateMaxLimit({30, 0}));
+    const auto ready = pending.wait_for(std::chrono::seconds(1));
+    EXPECT_EQ(ready, std::future_status::ready);
+    const bool admitted = pending.get();
+    EXPECT_TRUE(admitted);
+    if (admitted) {
+        dlist->ReleaseLoadingResource({50, 0});
+    }
+    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
+}
+
+// Pinning another cell must let the caller choose resource waiting without changing the slot default.
+class CacheSlotAdmissionTimeoutTest : public ::testing::Test {
+ protected:
+    void
+    Check(std::chrono::milliseconds slot_timeout, std::optional<std::chrono::milliseconds> override_timeout,
+          bool expect_wait) {
+        const ResourceUsage capacity{100, 0};
+        auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+        auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 60}, {1, 60}},
+                                                           std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
+                                                           "admission_timeout", StorageType::MEMORY);
+        auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                          slot_timeout, std::chrono::milliseconds(0));
+        auto held = slot->PinOneCellDirect(nullptr, 0);
+        auto pending = std::async(std::launch::async, [&] {
+            try {
+                auto pin = SemiInlineGet(slot->PinCells(nullptr, {1}, override_timeout));
+                return pin->get_cell_of(1)->cid == 1;
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(), milvus::InsufficientResource);
+                return false;
+            }
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (DListTestFriend::get_waiting_request_count(*dlist) == 0 &&
+               pending.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool queued = DListTestFriend::get_waiting_request_count(*dlist) != 0;
+        const bool completed = pending.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        // Release on both success and failure so a broken override cannot hang the test.
+        held.reset();
+        (void)slot->ManualEvict(0);
+        EXPECT_EQ(queued, expect_wait);
+        EXPECT_EQ(completed, !expect_wait);
+        EXPECT_EQ(pending.get(), expect_wait);
+        EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 0);
+        EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+        auto retry = SemiInlineGet(slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0)));
+        EXPECT_EQ(retry->get_cell_of(1)->cid, 1);
+        auto warm = slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0));
+        EXPECT_TRUE(warm.isReady());
+        EXPECT_FALSE(slot->ManualEvict(1));
+        retry.reset();
+        warm = folly::SemiFuture<std::shared_ptr<CellAccessor<TestCell>>>::makeEmpty();
+        EXPECT_TRUE(slot->ManualEvict(1));
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
+    }
+};
+
+TEST_F(CacheSlotAdmissionTimeoutTest, ZeroOverrideRejectsInsteadOfWaiting) {
+    Check(std::chrono::milliseconds(-1), std::chrono::milliseconds(0), false);
+}
+
+TEST_F(CacheSlotAdmissionTimeoutTest, PositiveOverrideWaitsDespiteZeroDefault) {
+    Check(std::chrono::milliseconds(0), std::chrono::milliseconds(5000), true);
+}
+
+TEST_F(CacheSlotAdmissionTimeoutTest, OmittedOverridePreservesInfiniteWait) {
+    Check(std::chrono::milliseconds(-1), std::nullopt, true);
 }

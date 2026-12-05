@@ -485,8 +485,7 @@ DList::reserveResourceInternalWithOverhead(const LoadingResourceUsage& usage, co
 std::pair<bool, ResourceUsage>
 DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void()> rollback) {
     TEST_SYNC_POINT("DList::ReserveResourceInternal");
-    const auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
-    const auto required_resources = using_resources + size;
+    auto required_resources = total_loaded_size_.load() + total_loading_size_.load() + size;
 
     // Combined logical and physical memory limit check
     bool logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
@@ -546,16 +545,15 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
             return {false, {}};
         }
 
-        // Successful eviction freed at least min_eviction, so the logical quota is now sufficient.
-        // Further rounds must use the newly read physical deficit, not the original logical deficit.
-        logical_limit_exceeded = false;
+        required_resources = total_loaded_size_.load() + total_loading_size_.load() + size;
+        logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
         if (physical_eviction_needed.AnyGTZero()) {
             physical_eviction_needed = checkPhysicalMemoryLimit(size);
             waiting_for_physical_memory_ |= physical_eviction_needed.AnyGTZero();
         }
     }
 
-    if (physical_eviction_needed.AnyGTZero()) {
+    if (logical_limit_exceeded || physical_eviction_needed.AnyGTZero()) {
         rollback();
         return {false, {}};
     }
@@ -763,6 +761,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
     // current_node_time is initialized when first_node_checked is set to true.
     std::chrono::steady_clock::time_point current_node_time;
 
+    ListNode* replacement_start = nullptr;
     for (ListNode* it = tail_; it != nullptr; it = it->next_) {
         bool need_lock = (!first_node_checked) || (current_node_time < time_threshold) || would_help(it->loaded_size());
 
@@ -799,6 +798,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
         // Stop if we've collected enough eviction size,
         // and either we are not evicting expired items or the current node is expired.
         if (size_to_evict.CanHold(expected_eviction) && (!evict_expired_items || current_node_time >= time_threshold)) {
+            replacement_start = it->next_;
             break;
         }
     }
@@ -831,14 +831,32 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
     }
 
     cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
-    for (auto* list_node : to_evict) {
-        popItem(list_node);   // must succeed, otherwise the node is not in the list
-        list_node->unload();  // NOTE: after unload(), the node's loaded_size() is reset to {0, 0} and state_ is reset
-                              // to NOT_LOADED.
-        // if this cell is evicted, loaded, pinned and unpinned within a single refresh window,
-        // the cell should be inserted into the LRU list again.
+    ResourceUsage reclaimed;
+    auto release_node = [&](ListNode* list_node) {
+        if (!list_node->try_release()) {
+            return;
+        }
+        const auto size = list_node->loaded_size();
+        popItem(list_node);
+        list_node->unload();
+        reclaimed += size;
         list_node->last_touch_ = std::chrono::steady_clock::now() - 2 * eviction_config_.cache_touch_window;
+    };
+    for (auto* list_node : to_evict) {
+        release_node(list_node);
     }
+    // Continue beyond the selected batch; failed candidates remain locked.
+    for (auto* node = replacement_start; node && !reclaimed.CanHold(expected_eviction);) {
+        auto* next = node->next_;
+        std::unique_lock lock(node->mtx_, std::try_to_lock);
+        if (lock.owns_lock() && node->pin_count_ == 0 &&
+            ((reclaimed.memory_bytes < expected_eviction.memory_bytes && node->loaded_size().memory_bytes > 0) ||
+             (reclaimed.file_bytes < expected_eviction.file_bytes && node->loaded_size().file_bytes > 0))) {
+            release_node(node);
+        }
+        node = next;
+    }
+    size_to_evict = reclaimed;
     // Refund logically evicted resources manually, waiting requests notification is left to caller.
     total_loaded_size_ -= size_to_evict;
     evictable_size_ -= size_to_evict;
@@ -871,14 +889,16 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
     {
         std::unique_lock<std::mutex> list_lock(list_mtx_);
         auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
-        if (!new_limit.CanHold(using_resources)) {
+        while (!new_limit.CanHold(using_resources)) {
             // positive means amount owed
             auto deficit = using_resources - new_limit;
             // deficit is the hard limit of eviction, if we cannot evict deficit, we give
             // up the limit change.
             if (!tryEvict(deficit, deficit).AnyGTZero()) {
+                notifyWaitingRequests();
                 return false;
             }
+            using_resources = total_loaded_size_.load() + total_loading_size_.load();
         }
         LOG_INFO("[MCL] UpdateMaxLimit: from {} to {}", max_resource_limit_.load().ToString(), new_limit.ToString());
         max_resource_limit_ = new_limit;

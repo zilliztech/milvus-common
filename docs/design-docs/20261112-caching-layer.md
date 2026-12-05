@@ -37,6 +37,11 @@ Both `LOADED` and `CACHED` indicate loaded data. `CACHED` relates to DList manag
 
 A Translator can request additional cells through `bonus_cells_to_be_loaded()`. Reservation with bonus cells first uses a zero timeout; if admission fails, the request falls back to essential cells and re-estimates the batch. Bonus sets from different loads can overlap. Ordinary request coalescing does not imply that all sources of loading are always deduplicated.
 
+The optional admission timeout on `PinCells()` applies to new loads claimed by
+that call. Omission uses the slot default; zero rejects unavailable resources
+with `InsufficientResource`. Existing shared loads retain their own policy.
+This timeout controls resource admission and sets no I/O deadline.
+
 ## 3. Access Lifetime
 
 CellAccessor holds both a `shared_ptr` to the Slot and NodePins for its cells. Pins are destroyed before the Slot reference, keeping nodes alive during unpin. Returned cell pointers do not carry independent ownership: keep the accessor alive throughout their use. Accessing a cell outside the accessor's protected set is undefined behavior.
@@ -54,6 +59,11 @@ Replacing strong ownership with `weak_ptr` changes cleanup responsibilities. If 
 - `resident`: final resources retained by the cells.
 - `private_overhead`: temporary peak resources reserved independently for each request.
 - `shared_overhead`: temporary resources whose entire lifetime is covered by an external shared runtime limiter.
+
+A Translator implementing `AsyncLoadingEstimator` can await independently
+admitted dependencies before the slot reserves resources for the current batch.
+The dependency graph must be acyclic. Re-estimation after a bonus-cell retry
+uses the same interface.
 
 Estimates must conservatively cover the interval from successful reservation until loading completes or fails, including actual batch concurrency. Final object size alone is not a loading-peak estimate. Temporary batch peaks need not be additive, so a reduced request must be re-estimated. Accounting actual resident usage with `CellByteSize()` does not repair a memory peak that already exceeded the estimate.
 
@@ -73,13 +83,24 @@ Important boundaries:
 
 Node locks protect node operations and loading state. DList's lock protects its shared list and associated reservation operations. Ordinary node paths can acquire the node lock before accessing DList. Eviction holds the DList lock and tries node locks without blocking, skipping unavailable nodes to avoid the opposite blocking lock order. Review both paths when changing either ordering.
 
+Manual eviction rejects non-evictable nodes, whose readers can borrow data without pins.
+
+Cells may implement `bool TryRelease() noexcept` to refuse eviction when
+their resources cannot be reclaimed. The hook runs under cache locks with no
+pins. Returning false preserves the cell, valid payload and resource charge.
+It must support retry and must never reenter cache operations. Returning true
+permits immediate destruction and refund. Final slot destruction relies on the
+cell destructor. Adding the virtual release hook changes the ListNode vtable;
+consumers must rebuild against the matching library and headers. DList tries other victims after refusal and rechecks actual
+usage after partial progress. A failed limit decrease preserves the old limit.
+
 DList selects candidates in shared-list order, but recency follows an unpin/touch-window policy rather than moving nodes on every read. Do not infer strict per-access LRU ordering. Pinned nodes cannot be evicted. Batch eviction affects other Slots sharing the domain, so time under the shared lock matters as well as throughput.
 
 Completing a Folly promise/future can run continuations inline. Notifications and promise completion must not retain locks that those continuations can reacquire. Returning from the loader does not by itself establish that all cache locks have been released.
 
 Asynchronous API contracts also matter:
 
-- `PinCells()` retains the Slot and resolved IDs in its future. Loading starts when the future is awaited or driven. A borrowed `OpContext` must outlive completion.
+- `PinCells()` returns a ready future when it can pin every requested cell immediately. On a miss, it retains the Slot and resolved IDs in a deferred operation. Loading starts when the future is driven. Dropping an unconsumed ready future releases its pins. A borrowed `OpContext` must outlive completion.
 - The default `get_cells_async()` calls synchronous `get_cells()`; it does not automatically offload blocking I/O. Overrides must await/offload appropriately and drain issued work before returning or throwing.
 - `Pin*Direct()` and synchronous creation block. Do not occupy an executor needed by the load itself, which can exhaust the workers required for progress.
 - Call Warmup once before ordinary pinning. Background warmup uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution.

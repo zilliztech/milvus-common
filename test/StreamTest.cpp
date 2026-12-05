@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
+#include <memory>
+#ifdef __linux__
+#include <sys/socket.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -10,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/EasyAssert.h"
 #include "filemanager/impl/LocalFileManager.h"
 #include "filemanager/impl/LocalInputStream.h"
 #include "filemanager/impl/LocalOutputStream.h"
@@ -135,6 +141,98 @@ TEST_F(StreamTest, LocalOutputStream_TemplateWrite) {
 TEST_F(StreamTest, LocalOutputStream_InvalidPath) {
     EXPECT_THROW(LocalOutputStream("/nonexistent/path/file.bin"), std::runtime_error);
 }
+
+namespace {
+template <class Action>
+void
+ExpectStreamError(Action&& action, ErrorCode code) {
+    try {
+        action();
+        FAIL() << "stream operation unexpectedly succeeded";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), code);
+    }
+}
+}  // namespace
+
+TEST_F(StreamTest, LocalOutputStream_TypedOpenAndClosedFailures) {
+    ExpectStreamError([&] { LocalOutputStream out(temp_file_ + "/missing"); }, FileOpenFailed);
+    LocalOutputStream out(temp_file_);
+    EXPECT_EQ(out.Write("", 0), 0);
+    out.Close();
+    EXPECT_NO_THROW(out.Close());
+    ExpectStreamError([&] { out.Tell(); }, FileWriteFailed);
+    ExpectStreamError([&] { out.Write("x", 1); }, FileWriteFailed);
+    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(input);
+    ASSERT_EQ(std::fwrite("x", 1, 1, input.get()), 1);
+    std::rewind(input.get());
+    ExpectStreamError([&] { out.Write(fileno(input.get()), 1); }, FileWriteFailed);
+    EXPECT_EQ(::lseek(fileno(input.get()), 0, SEEK_CUR), 0);
+}
+
+TEST_F(StreamTest, LocalOutputStream_ReadFailureAndOversizedWrite) {
+    LocalOutputStream out(temp_file_);
+    ExpectStreamError([&] { out.Write(-1, 10); }, FileReadFailed);
+    ExpectStreamError([&] { out.Write("", std::numeric_limits<size_t>::max()); }, Unsupported);
+    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(input);
+    ASSERT_EQ(std::fwrite("abc", 1, 3, input.get()), 3);
+    std::rewind(input.get());
+    ExpectStreamError([&] { out.Write(fileno(input.get()), 4); }, FileReadFailed);
+    out.Close();
+}
+
+#ifdef __linux__
+TEST_F(StreamTest, LocalOutputStream_DeviceFullReportsWriteAndClose) {
+    LocalOutputStream buffered("/dev/full");
+    EXPECT_EQ(buffered.Write("x", 1), 1);
+    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
+    ExpectStreamError([&] { buffered.Close(); }, FileWriteFailed);
+    LocalOutputStream direct("/dev/full");
+    const auto data = GenerateTestData(65536);
+    ExpectStreamError([&] { direct.Write(data.data(), data.size()); }, FileWriteFailed);
+    ExpectStreamError([&] { direct.Tell(); }, FileWriteFailed);
+    ExpectStreamError([&] { direct.Close(); }, FileWriteFailed);
+    // Destructor remains safe after failed explicit close and during unwinding.
+    EXPECT_THROW(([] {
+                     LocalOutputStream out("/dev/full");
+                     out.Write("x", 1);
+                     throw std::runtime_error("unwind");
+                 }()),
+                 std::runtime_error);
+}
+
+TEST_F(StreamTest, LocalOutputStream_FdCopyUsesCheckedWrites) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> input(std::tmpfile(), &std::fclose);
+    ASSERT_TRUE(input);
+    const auto data = GenerateTestData(65536);
+    ASSERT_EQ(std::fwrite(data.data(), 1, data.size(), input.get()), data.size());
+    std::rewind(input.get());
+    LocalOutputStream out("/dev/full");
+    ExpectStreamError([&] { out.Write(fileno(input.get()), data.size()); }, FileWriteFailed);
+}
+
+TEST_F(StreamTest, LocalOutputStream_FdCopyAcceptsShortReads) {
+    struct Sockets {
+        int fd[2]{-1, -1};
+        ~Sockets() {
+            for (auto f : fd)
+                if (f >= 0)
+                    ::close(f);
+        }
+    } sockets;
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets.fd), 0);
+    ASSERT_EQ(::write(sockets.fd[0], "abc", 3), 3);
+    ASSERT_EQ(::write(sockets.fd[0], "defg", 4), 4);
+    LocalOutputStream out(temp_file_);
+    EXPECT_EQ(out.Write(sockets.fd[1], 7), 7);
+    EXPECT_EQ(out.Tell(), 7);
+    out.Close();
+    std::ifstream file(temp_file_, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(file), {}), "abcdefg");
+}
+#endif
 
 // ============================================================================
 // LocalInputStream Tests
