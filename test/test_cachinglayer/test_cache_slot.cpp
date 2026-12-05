@@ -509,9 +509,46 @@ TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
     EXPECT_EQ(cache_slot_->MetadataBytes(), metadata);
 }
 
+TEST_F(CacheSlotTest, MetadataBytesIncludeTranslatorWithoutChargingPayloadBudget) {
+    class MetadataTranslator : public MockTranslator {
+     public:
+        using MockTranslator::MockTranslator;
+
+        uint64_t
+        metadata_bytes() const noexcept override {
+            return sizeof(*this) + extra_metadata.capacity();
+        }
+
+        std::vector<char> extra_metadata = std::vector<char>(4096);
+    };
+    auto translator =
+        std::make_unique<MetadataTranslator>(cell_sizes_, uid_to_cid_map_, "metadata", StorageType::MEMORY);
+    const auto translator_bytes = translator->metadata_bytes();
+    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist_.get(), true, true, false,
+                                                      std::chrono::milliseconds(100000), std::chrono::milliseconds(0));
+    EXPECT_EQ(translator_->metadata_bytes(), 0);
+    const auto expected = cache_slot_->MetadataBytes() + translator_bytes;
+    EXPECT_EQ(slot->MetadataBytes(), expected);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+    {
+        auto pins = slot->PinCellsDirect(nullptr, {10, 20, 30, 40, 50});
+        EXPECT_EQ(slot->MetadataBytes(), expected);
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), (ResourceUsage{TOTAL_CELL_SIZE_BYTES, 0}));
+    }
+    EXPECT_TRUE(slot->ManualEvictAll());
+    EXPECT_EQ(slot->MetadataBytes(), expected);
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
+}
+
 TEST_F(CacheSlotTest, MetadataEstimateSupportsEmptyLargeAndOverflowCounts) {
     using Slot = CacheSlot<TestCell>;
     EXPECT_EQ(Slot::EstimateMetadataBytes(0), sizeof(Slot));
+    EXPECT_EQ(Slot::EstimateMetadataBytes(0, 4096), sizeof(Slot) + 4096);
+    EXPECT_EQ(Slot::EstimateMetadataBytes(8192, 4096), Slot::EstimateMetadataBytes(8192) + 4096);
+    const auto maximum = std::numeric_limits<uint64_t>::max();
+    EXPECT_EQ(Slot::EstimateMetadataBytes(0, maximum - sizeof(Slot)), maximum);
+    EXPECT_EQ(Slot::EstimateMetadataBytes(0, maximum), maximum);
+    EXPECT_EQ(Slot::EstimateMetadataBytes(maximum, maximum), maximum);
     EXPECT_GT(Slot::EstimateMetadataBytes(8192), sizeof(Slot) + 8192 * sizeof(ListNode));
     EXPECT_EQ(Slot::EstimateMetadataBytes(std::numeric_limits<uint64_t>::max()), std::numeric_limits<uint64_t>::max());
     auto empty = std::make_shared<Slot>(
@@ -519,6 +556,23 @@ TEST_F(CacheSlotTest, MetadataEstimateSupportsEmptyLargeAndOverflowCounts) {
                                          std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
         dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
     EXPECT_EQ(empty->MetadataBytes(), Slot::EstimateMetadataBytes(0));
+}
+
+TEST_F(CacheSlotTest, MetadataBytesSaturateWhenTranslatorReportsMaximum) {
+    class SaturatedTranslator : public MockTranslator {
+     public:
+        using MockTranslator::MockTranslator;
+
+        uint64_t
+        metadata_bytes() const noexcept override {
+            return std::numeric_limits<uint64_t>::max();
+        }
+    };
+    auto slot = std::make_shared<CacheSlot<TestCell>>(
+        std::make_unique<SaturatedTranslator>(cell_sizes_, uid_to_cid_map_, "saturated", StorageType::MEMORY),
+        dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+    EXPECT_EQ(slot->MetadataBytes(), std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
 }
 
 TEST_F(CacheSlotTest, Initialization) {

@@ -13,6 +13,7 @@
 
 #include <folly/coro/Task.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -87,6 +88,15 @@ template <typename CellT>
 class Translator {
  public:
     using value_type = CellT;
+
+    // Bytes owned by the concrete translator, including its object and Meta storage.
+    // Exclude cell payloads, loading scratch and shared resources charged by another owner.
+    // Overrides must be allocation-free, thread-safe and stable while owned by a CacheSlot.
+    // Zero preserves existing translators' accounting until they opt in.
+    virtual uint64_t
+    metadata_bytes() const noexcept {
+        return 0;
+    }
 
     virtual size_t
     num_cells() const = 0;

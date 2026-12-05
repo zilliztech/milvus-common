@@ -207,19 +207,30 @@ When migrating from the old pair, move temporary allocations to private overhead
 
 ### Slot metadata owned outside loaded cells
 
-`CacheSlot<CellT>::EstimateMetadataBytes(num_cells)` reports the slot object,
-per-cell management objects and requested pointer-array storage before construction.
-It performs no allocation or registration and saturates at `UINT64_MAX` on overflow.
-`slot.MetadataBytes()` reports the same storage using the actual pointer capacity;
-it is immutable after construction and needs no lock, even while payloads load or evict.
-Neither function includes payloads, translator-owned memory, allocator/shared-pointer
-overhead, separately allocated metrics or in-flight load/pin state.
+`CacheSlot<CellT>::EstimateMetadataBytes(num_cells, translator_bytes = 0)` reports
+the slot object, per-cell management objects, requested pointer-array storage and
+caller-supplied translator metadata estimate before construction. It performs no
+allocation or registration and saturates at `UINT64_MAX` on overflow.
+`slot.MetadataBytes()` uses the actual pointer capacity and adds
+`translator.metadata_bytes()`, also saturating on overflow.
+
+`Translator::metadata_bytes()` defaults to zero so existing subclasses retain their
+accounting behavior. Overrides include the concrete translator object and exclusively
+owned dynamic metadata. Inline `Meta` storage is already part of the object size;
+separately allocated Meta storage and its owned dynamic allocations also count.
+Shared resources belong to their accounting owner. Overrides must not allocate or
+throw, must support concurrent calls, and must remain stable while owned by a slot.
+Neither slot function includes cell payloads, loading scratch, allocator/shared-pointer
+overhead, separately allocated slot metrics or in-flight load/pin state.
 
 These functions do not charge resources themselves. An owner such as an index engine
-can include this storage in its own metadata accounting, separately from component
-pages charged by the inner slots. Owners must charge shared slots only once and retain
-that charge for as long as any lease can keep the slots alive. This does not change
-the existing resident/private/shared loading-reservation contract.
+can include the result in its own metadata accounting, separately from component
+pages charged by the inner slots. When a translator opts in, its owner must remove
+any separate charge for the same translator metadata. Owners must charge shared slots
+only once and retain that charge for as long as any lease can keep the slots alive.
+The existing resident/private/shared loading estimates must not include this
+separately accounted metadata. Adding the virtual translator method requires consumers
+to rebuild with matching headers and library; it preserves source, not binary, compatibility.
 
 ### 4.2 Group Creation
 
