@@ -1212,15 +1212,18 @@ TEST_F(CoroutineCacheTest, NodeReleaseAllowsInlineReservationReentry) {
         auto release = folly::makeGuard([&] { dlist->ReleaseLoadingResource({3996, 0}); });
         auto pending = dlist->ReserveLoadingResourceWithTimeout({100, 0}, std::chrono::milliseconds(-1))
                            .via(&folly::InlineExecutor::instance())
-                           .thenValue([&](bool success) {
+                           .thenValue([&, weak_slot = std::weak_ptr<CacheSlot<TestCell>>(slot)](bool success) {
                                EXPECT_TRUE(success);
-                               EXPECT_FALSE(slot->IsCached(0));
+                               if (auto retained = weak_slot.lock()) {
+                                   EXPECT_FALSE(retained->IsCached(0));
+                               }
                                dlist->ReleaseLoadingResource({100, 0});
                            });
         ASSERT_FALSE(pending.isReady());
         pin.reset();
         if (!evictable) {
-            EXPECT_TRUE(slot->ManualEvict(0));
+            EXPECT_FALSE(slot->ManualEvict(0));
+            slot.reset();
         }
         pending.wait(std::chrono::seconds(2));
         ASSERT_TRUE(pending.isReady());
@@ -3690,6 +3693,12 @@ TEST(CacheSlotBorrowTest, TryBorrowCellReturnsResidentCellAfterWarmup) {
         ASSERT_NE(borrowed, nullptr);
         auto accessor = cache_slot->PinOneCellDirect(nullptr, uid);
         EXPECT_EQ(borrowed, accessor->get_cell_of(uid));
+        EXPECT_FALSE(cache_slot->ManualEvict(uid));
+        EXPECT_FALSE(cache_slot->ManualEvictAll());
+        EXPECT_EQ(cache_slot->TryBorrowCell(uid), borrowed);
+        ASSERT_NE(accessor->get_cell_of(uid), nullptr);
+        EXPECT_EQ(accessor->get_cell_of(uid)->cid, uid);
+        EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{200, 0}));
     }
 }
 

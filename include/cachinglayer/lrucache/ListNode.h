@@ -83,8 +83,8 @@ class ListNode {
     [[nodiscard]] bool
     is_loaded_or_cached() const;
 
-    // Manually evicts the cell if it is not pinned.
-    // Returns true if the cell ends up in a state other than LOADED.
+    // Manually evicts an evictable, loaded and unpinned cell.
+    // Returns true only when the payload is released.
     bool
     manual_evict();
 

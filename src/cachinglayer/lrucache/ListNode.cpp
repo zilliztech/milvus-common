@@ -60,6 +60,10 @@ ListNode::~ListNode() {
 
 bool
 ListNode::manual_evict() {
+    // Resident readers may bypass pinning and retain borrowed cell pointers.
+    if (!evictable_) {
+        return false;
+    }
     std::unique_lock<std::shared_mutex> lock(mtx_);
     switch (state_) {
         case State::CACHED:

@@ -83,6 +83,8 @@ Important boundaries:
 
 Node locks protect node operations and loading state. DList's lock protects its shared list and associated reservation operations. Ordinary node paths can acquire the node lock before accessing DList. Eviction holds the DList lock and tries node locks without blocking, skipping unavailable nodes to avoid the opposite blocking lock order. Review both paths when changing either ordering.
 
+Manual eviction rejects non-evictable nodes, whose readers can borrow data without pins.
+
 Cells may implement `bool TryRelease() noexcept` to refuse eviction when
 their resources cannot be reclaimed. The hook runs under cache locks with no
 pins. Returning false preserves the cell, valid payload and resource charge.

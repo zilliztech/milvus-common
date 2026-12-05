@@ -282,14 +282,14 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                                                       timeout_override.value_or(loading_timeout_)));
     }
 
-    // Manually evicts the cell if it is LOADED and not pinned.
+    // Manually evicts a loaded, unpinned cell only when the slot is evictable.
     // Returns true if the eviction happened.
     bool
     ManualEvict(cid_t cid) {
         return cells_[cid]->manual_evict();
     }
 
-    // Manually evicts all cells that are LOADED and not pinned.
+    // Manually evicts loaded, unpinned cells only when the slot is evictable.
     // Returns true if eviction happened on any cell.
     bool
     ManualEvictAll() {
