@@ -496,7 +496,6 @@ class CacheSlotTest : public ::testing::Test {
 TEST_F(CacheSlotTest, MetadataBytesExcludePayloadAndSurviveEviction) {
     using Slot = CacheSlot<TestCell>;
     const auto metadata = cache_slot_->MetadataBytes();
-    EXPECT_GE(metadata, Slot::EstimateMetadataBytes(NUM_UNIQUE_CIDS));
     EXPECT_GT(metadata, sizeof(Slot) + NUM_UNIQUE_CIDS * sizeof(ListNode));
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
     {
@@ -540,22 +539,13 @@ TEST_F(CacheSlotTest, MetadataBytesIncludeTranslatorWithoutChargingPayloadBudget
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist_), ResourceUsage{});
 }
 
-TEST_F(CacheSlotTest, MetadataEstimateSupportsEmptyLargeAndOverflowCounts) {
+TEST_F(CacheSlotTest, MetadataBytesSupportEmptySlot) {
     using Slot = CacheSlot<TestCell>;
-    EXPECT_EQ(Slot::EstimateMetadataBytes(0), sizeof(Slot));
-    EXPECT_EQ(Slot::EstimateMetadataBytes(0, 4096), sizeof(Slot) + 4096);
-    EXPECT_EQ(Slot::EstimateMetadataBytes(8192, 4096), Slot::EstimateMetadataBytes(8192) + 4096);
-    const auto maximum = std::numeric_limits<uint64_t>::max();
-    EXPECT_EQ(Slot::EstimateMetadataBytes(0, maximum - sizeof(Slot)), maximum);
-    EXPECT_EQ(Slot::EstimateMetadataBytes(0, maximum), maximum);
-    EXPECT_EQ(Slot::EstimateMetadataBytes(maximum, maximum), maximum);
-    EXPECT_GT(Slot::EstimateMetadataBytes(8192), sizeof(Slot) + 8192 * sizeof(ListNode));
-    EXPECT_EQ(Slot::EstimateMetadataBytes(std::numeric_limits<uint64_t>::max()), std::numeric_limits<uint64_t>::max());
     auto empty = std::make_shared<Slot>(
         std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{},
                                          std::unordered_map<cl_uid_t, cid_t>{}, "empty", StorageType::MEMORY),
         dlist_.get(), true, true, false, std::chrono::milliseconds(0), std::chrono::milliseconds(0));
-    EXPECT_EQ(empty->MetadataBytes(), Slot::EstimateMetadataBytes(0));
+    EXPECT_EQ(empty->MetadataBytes(), sizeof(Slot));
 }
 
 TEST_F(CacheSlotTest, MetadataBytesSaturateWhenTranslatorReportsMaximum) {

@@ -207,12 +207,10 @@ When migrating from the old pair, move temporary allocations to private overhead
 
 ### Slot metadata owned outside loaded cells
 
-`CacheSlot<CellT>::EstimateMetadataBytes(num_cells, translator_bytes = 0)` reports
-the slot object, per-cell management objects, requested pointer-array storage and
-caller-supplied translator metadata estimate before construction. It performs no
-allocation or registration and saturates at `UINT64_MAX` on overflow.
-`slot.MetadataBytes()` uses the actual pointer capacity and adds
-`translator.metadata_bytes()`, also saturating on overflow.
+`slot.MetadataBytes()` reports the constructed slot object, per-cell management
+objects, actual pointer-array capacity and `translator.metadata_bytes()`.
+The total saturates at `UINT64_MAX` on overflow. There is no pre-construction estimate
+or separate admission for this metadata.
 
 `Translator::metadata_bytes()` defaults to zero so existing subclasses retain their
 accounting behavior. Overrides include the concrete translator object and exclusively
@@ -220,17 +218,15 @@ owned dynamic metadata. Inline `Meta` storage is already part of the object size
 separately allocated Meta storage and its owned dynamic allocations also count.
 Shared resources belong to their accounting owner. Overrides must not allocate or
 throw, must support concurrent calls, and must remain stable while owned by a slot.
-Neither slot function includes cell payloads, loading scratch, allocator/shared-pointer
+The slot total excludes cell payloads, loading scratch, allocator/shared-pointer
 overhead, separately allocated slot metrics or in-flight load/pin state.
 
-These functions do not charge resources themselves. An owner such as an index engine
-can include the result in its own metadata accounting, separately from component
-pages charged by the inner slots. When a translator opts in, its owner must remove
-any separate charge for the same translator metadata. Owners must charge shared slots
-only once and retain that charge for as long as any lease can keep the slots alive.
-The existing resident/private/shared loading estimates must not include this
-separately accounted metadata. Adding the virtual translator method requires consumers
-to rebuild with matching headers and library; it preserves source, not binary, compatibility.
+Metadata reporting does not reserve or charge resources. Small management objects
+are reported without separate admission; large metadata should be stored as payload
+in a separate CacheSlot so normal loading, accounting and eviction apply. Do not
+include those separately cached payloads again in the translator's metadata size.
+Adding the virtual translator method requires consumers to rebuild with matching
+headers and library; it preserves source, not binary, compatibility.
 
 ### 4.2 Group Creation
 

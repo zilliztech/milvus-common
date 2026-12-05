@@ -63,27 +63,10 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  public:
     static constexpr bool supports_fallible_release = true;
 
-    /** @brief Slot, per-cell objects, pointer storage and translator metadata, in bytes.
-     * Pass the translator's metadata estimate before construction; omission counts zero.
-     * Excludes payloads, allocator/control-block overhead, separately allocated slot
-     * metrics and in-flight load/pin state. No resources are charged.
-     * The estimate assumes vector capacity equals num_cells; MetadataBytes()
-     * reports the actual pointer capacity after construction. Overflow saturates.
-     */
-    static uint64_t
-    EstimateMetadataBytes(uint64_t num_cells, uint64_t translator_bytes = 0) noexcept {
-        constexpr uint64_t per_cell = sizeof(CacheCell) + sizeof(std::unique_ptr<CacheCell>);
-        constexpr auto maximum = std::numeric_limits<uint64_t>::max();
-        if (num_cells > (maximum - sizeof(CacheSlot)) / per_cell) {
-            return maximum;
-        }
-        const auto slot_bytes = sizeof(CacheSlot) + num_cells * per_cell;
-        return slot_bytes + std::min(translator_bytes, maximum - slot_bytes);
-    }
-
     /** @brief Owned slot/cell storage plus Translator::metadata_bytes().
-     * Same exclusions as EstimateMetadataBytes(). Immutable after construction;
-     * callers may include it in their owning object's charge without a lock.
+     * Excludes payloads, allocator/control-block overhead, separately allocated slot
+     * metrics and in-flight load/pin state. Immutable after construction; no lock
+     * or resource reservation is needed. Overflow saturates.
      */
     uint64_t
     MetadataBytes() const noexcept {
