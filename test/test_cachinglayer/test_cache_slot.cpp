@@ -3770,6 +3770,34 @@ TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
 }
 
+TEST_F(CacheSlotReleaseTest, FailedLimitDecreaseWakesWaitersAfterPartialReclamation) {
+    dlist->UpdateLowWatermark({0, 0});
+    dlist->UpdateHighWatermark({0, 0});
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    auto pending = std::async(std::launch::async, [&] {
+        return SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout({50, 0}, std::chrono::seconds(3)));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (DListTestFriend::get_waiting_request_count(*dlist) == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 1);
+    {
+        auto lock = DListTestFriend::test_lock_list(dlist.get());
+        cells[1]->release_allowed = true;
+    }
+    EXPECT_FALSE(dlist->UpdateMaxLimit({30, 0}));
+    const auto ready = pending.wait_for(std::chrono::seconds(1));
+    EXPECT_EQ(ready, std::future_status::ready);
+    const bool admitted = pending.get();
+    EXPECT_TRUE(admitted);
+    if (admitted) {
+        dlist->ReleaseLoadingResource({50, 0});
+    }
+    EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
+}
+
 // Pinning another cell must let the caller choose resource waiting without changing the slot default.
 class CacheSlotAdmissionTimeoutTest : public ::testing::Test {
  protected:

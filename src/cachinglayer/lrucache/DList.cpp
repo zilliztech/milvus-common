@@ -761,6 +761,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
     // current_node_time is initialized when first_node_checked is set to true.
     std::chrono::steady_clock::time_point current_node_time;
 
+    ListNode* replacement_start = nullptr;
     for (ListNode* it = tail_; it != nullptr; it = it->next_) {
         bool need_lock = (!first_node_checked) || (current_node_time < time_threshold) || would_help(it->loaded_size());
 
@@ -797,6 +798,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
         // Stop if we've collected enough eviction size,
         // and either we are not evicting expired items or the current node is expired.
         if (size_to_evict.CanHold(expected_eviction) && (!evict_expired_items || current_node_time >= time_threshold)) {
+            replacement_start = it->next_;
             break;
         }
     }
@@ -843,17 +845,9 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
     for (auto* list_node : to_evict) {
         release_node(list_node);
     }
-    // Failed candidates remain locked above. Try later victims without retrying
-    // those failures or blocking on a concurrently pinned node.
-    if (!reclaimed.CanHold(expected_eviction)) {
-        std::sort(to_evict.begin(), to_evict.end(), std::less<ListNode*>{});
-    }
-    for (auto* node = tail_; node && !reclaimed.CanHold(expected_eviction);) {
+    // Continue beyond the selected batch; failed candidates remain locked.
+    for (auto* node = replacement_start; node && !reclaimed.CanHold(expected_eviction);) {
         auto* next = node->next_;
-        if (std::binary_search(to_evict.begin(), to_evict.end(), node, std::less<ListNode*>{})) {
-            node = next;
-            continue;
-        }
         std::unique_lock lock(node->mtx_, std::try_to_lock);
         if (lock.owns_lock() && node->pin_count_ == 0 &&
             ((reclaimed.memory_bytes < expected_eviction.memory_bytes && node->loaded_size().memory_bytes > 0) ||
@@ -901,6 +895,7 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
             // deficit is the hard limit of eviction, if we cannot evict deficit, we give
             // up the limit change.
             if (!tryEvict(deficit, deficit).AnyGTZero()) {
+                notifyWaitingRequests();
                 return false;
             }
             using_resources = total_loaded_size_.load() + total_loading_size_.load();
