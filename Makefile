@@ -2,9 +2,21 @@ BUILD_DIR     := build
 BUILD_TYPE    := Release
 CONAN_CPPSTD  ?= 20
 CONAN_EXTRA   ?=
+CONAN_PROFILE ?=
 CMAKE_EXTRA   ?=
 NPROC         := $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 UNAME_S       := $(shell uname -s)
+
+# Pass one custom Conan profile for both host and build (e.g. a profile that
+# pins a specific compiler, optionally with tools.build:compiler_executables
+# in its [conf] section). Kept separate from CONAN_EXTRA so the two never
+# clobber each other; command-line -s settings in CONAN_EXTRA still override
+# profile settings per Conan semantics.
+ifeq ($(strip $(CONAN_PROFILE)),)
+    CONAN_PROFILE_ARGS :=
+else
+    CONAN_PROFILE_ARGS := -pr:h $(CONAN_PROFILE) -pr:b $(CONAN_PROFILE)
+endif
 
 .PHONY: all configure build clean test install conan deps
 
@@ -32,6 +44,7 @@ conan: deps
 		-s compiler.cppstd=$(CONAN_CPPSTD) \
 		-c tools.build:jobs=$(NPROC) \
 		-of $(BUILD_DIR) \
+		$(CONAN_PROFILE_ARGS) \
 		$(CONAN_EXTRA)
 
 configure: conan
