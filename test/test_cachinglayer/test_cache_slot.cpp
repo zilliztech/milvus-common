@@ -508,11 +508,11 @@ TEST_F(CacheSlotTest, LoadTaskAllocationFailureAllowsRetry) {
             EXPECT_EQ(failed, injected);
             EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist_), ResourceUsage{});
 
-            auto retry = folly::coro::co_withExecutor(folly::getKeepAliveToken(&folly::InlineExecutor::instance()),
-                                                      AwaitPin(cache_slot_->PinCells(nullptr, {10})))
-                             .start();
-            ASSERT_TRUE(retry.isReady());
-            EXPECT_NE(std::move(retry).get()->get_cell_of(10), nullptr);
+            // Run the retry inline via blockingWait: folly forbids running a coro::Task on the
+            // InlineExecutor (fatal check under !NDEBUG). Use a temporary so the pin held by
+            // the returned CellAccessor is released before ManualEvict below.
+            EXPECT_NE(folly::coro::blockingWait(AwaitPin(cache_slot_->PinCells(nullptr, {10})))->get_cell_of(10),
+                      nullptr);
             EXPECT_TRUE(cache_slot_->ManualEvict(0));
             if (!injected) {
                 break;
