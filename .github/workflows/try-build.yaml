@@ -1,6 +1,6 @@
 name: Try Build
 
-run-name: Try build on ${{ inputs.runner }}${{ inputs.compiler != 'runner-native' && format(' ({0})', inputs.compiler) || '' }}
+run-name: Try build on ${{ inputs.runner }} (${{ inputs.compiler != 'runner-native' && format('{0} ', inputs.compiler) || '' }}${{ inputs.build_type == 'Debug' && 'debug' || 'release' }})
 
 # Manually triggered workflow to test the project on runner/compiler
 # environments that are not covered by the regular UT matrix.
