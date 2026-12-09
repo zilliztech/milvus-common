@@ -37,6 +37,14 @@ on:
           - clang-22
           - clang-23
         default: runner-native
+      build_type:
+        description: 'CMake/Conan build type'
+        required: true
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
       extra_options:
         description: 'extra conan options appended to CONAN_EXTRA (e.g. -o \\&:with_asan=True)'
         required: false
@@ -287,7 +295,7 @@ jobs:
           if [ -n "$INPUT_EXTRA_OPTIONS" ]; then
             CONAN_EXTRA="$CONAN_EXTRA $INPUT_EXTRA_OPTIONS"
           fi
-          make test BUILD_TYPE=Release CONAN_EXTRA="$CONAN_EXTRA"
+          make test BUILD_TYPE=${{ github.event.inputs.build_type }} CONAN_EXTRA="$CONAN_EXTRA"
 
       - name: Print build summary
         run: |
