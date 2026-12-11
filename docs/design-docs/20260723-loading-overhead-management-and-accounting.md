@@ -205,6 +205,29 @@ All estimates must be non-negative and conservative from successful reservation 
 
 When migrating from the old pair, move temporary allocations to private overhead unless their entire lifetime is covered by the configured runtime limiter. For example, a complete bitmap sidecar retained while constructing the index is private; download scratch held only under a global admission lease can be shared. Changing this common interface does not classify downstream Milvus allocations automatically.
 
+### Slot metadata owned outside loaded cells
+
+`slot.MetadataBytes()` reports the constructed slot object, per-cell management
+objects, actual pointer-array capacity and `translator.metadata_bytes()`.
+The total saturates at `UINT64_MAX` on overflow. There is no pre-construction estimate
+or separate admission for this metadata.
+
+`Translator::metadata_bytes()` defaults to zero so existing subclasses retain their
+accounting behavior. Overrides include the concrete translator object and exclusively
+owned dynamic metadata. Inline `Meta` storage is already part of the object size;
+separately allocated Meta storage and its owned dynamic allocations also count.
+Shared resources belong to their accounting owner. Overrides must not allocate or
+throw, must support concurrent calls, and must remain stable while owned by a slot.
+The slot total excludes cell payloads, loading scratch, allocator/shared-pointer
+overhead, separately allocated slot metrics or in-flight load/pin state.
+
+Metadata reporting does not reserve or charge resources. Small management objects
+are reported without separate admission; large metadata should be stored as payload
+in a separate CacheSlot so normal loading, accounting and eviction apply. Do not
+include those separately cached payloads again in the translator's metadata size.
+Adding the virtual translator method requires consumers to rebuild with matching
+headers and library; it preserves source, not binary, compatibility.
+
 ### 4.2 Group Creation
 
 A Group is explicitly created by the Policy owner through Manager/DList before any CacheSlot registers membership:

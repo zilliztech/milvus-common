@@ -26,6 +26,8 @@ class LocalOutputStream : public OutputStream {
     size_t
     Write(int fd, size_t size) override;
 
+    // Explicit close reports buffered write failures; destruction is best effort.
+    // Successful close is idempotent. A failed output must not be published/reused.
     void
     Close() override;
 

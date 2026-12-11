@@ -13,6 +13,7 @@
 
 #include <folly/coro/Task.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -69,6 +70,15 @@ class Translator {
  public:
     using value_type = CellT;
 
+    // Bytes owned by the concrete translator, including its object and Meta storage.
+    // Exclude cell payloads, loading scratch and shared resources charged by another owner.
+    // Overrides must be allocation-free, thread-safe and stable while owned by a CacheSlot.
+    // Zero preserves existing translators' accounting until they opt in.
+    virtual uint64_t
+    metadata_bytes() const noexcept {
+        return 0;
+    }
+
     virtual size_t
     num_cells() const = 0;
     virtual cid_t
@@ -82,6 +92,21 @@ class Translator {
     // Empty input returns zero. Loaded cells are charged individually using CellByteSize().
     virtual LoadingResourceUsage
     estimated_loading_usage(const std::vector<cid_t>& cids) const = 0;
+
+    /**
+     * @brief Estimate a cold load, optionally awaiting independently admitted dependencies.
+     * @param ctx Borrowed until completion, may be null.
+     * @param cids Borrowed batch, which may be retried without bonus cells.
+     * @note The default calls estimated_loading_usage() on the awaiting executor.
+     * This batch has no reservation yet. Avoid loading its payload or introducing cyclic dependencies.
+     * Overrides must support concurrent batches, drain issued work on failure, and
+     * keep the estimate valid through get_cells_async() completion. Warmup uses the same path.
+     */
+    virtual folly::coro::Task<LoadingResourceUsage>
+    estimated_loading_usage_async(OpContext* ctx, const std::vector<cid_t>& cids) const {
+        co_return estimated_loading_usage(cids);
+    }
+
     // must be unique to identify a CacheSlot.
     virtual const std::string&
     key() const = 0;
