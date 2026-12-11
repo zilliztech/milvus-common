@@ -274,7 +274,7 @@ class MockTranslator : public Translator<TestCell> {
     bool for_concurrent_test_ = false;
 };
 
-class BatchEstimateTranslator : public MockTranslator, public AsyncLoadingEstimator {
+class BatchEstimateTranslator : public MockTranslator {
  public:
     BatchEstimateTranslator()
         : MockTranslator({{0, 10}, {1, 20}, {2, 100}}, {{0, 0}, {1, 1}, {2, 2}}, "batch_estimate",
@@ -753,7 +753,7 @@ class CoroutineCacheTest : public ::testing::Test {
 };
 
 TEST_F(CoroutineCacheTest, AsyncEstimatePrecedesAdmissionAndCanRetry) {
-    class EstimatingTranslator : public MockTranslator, public AsyncLoadingEstimator {
+    class EstimatingTranslator : public MockTranslator {
      public:
         EstimatingTranslator(std::shared_ptr<CacheLoadGate> gate, DList* list)
             : MockTranslator({{0, 100}}, {{0, 0}}, "async_estimate", StorageType::MEMORY),
@@ -3803,12 +3803,47 @@ TEST_F(CacheSlotReleaseTest, PartialReclamationStillChecksAdmissionLimit) {
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
 }
 
+TEST_F(CacheSlotReleaseTest, FailedReservationWakesWaitersAfterPartialReclamation) {
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    auto pending = dlist->ReserveLoadingResourceWithTimeout({50, 0}, std::chrono::seconds(3));
+    ASSERT_FALSE(pending.isReady());
+    {
+        const auto lock = DListTestFriend::test_lock_list(dlist.get());
+        cells[1]->release_allowed = true;
+    }
+
+    EXPECT_FALSE(Reserve(90));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
+    ASSERT_TRUE(SemiInlineGet(std::move(pending)));
+    dlist->ReleaseLoadingResource({50, 0});
+}
+
 TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
     cells[0]->release_allowed = false;
     ASSERT_TRUE(Reserve(50));
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
     EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
     dlist->ReleaseLoadingResource({50, 0});
+}
+
+TEST(CacheSlotReclamationTest, RevisitsSkippedCellWhenSelectedVictimsRefuseRelease) {
+    const ResourceUsage capacity{400, 100};
+    auto dlist = std::make_shared<DList>(true, capacity, ResourceUsage{300, 0}, capacity, EvictionConfig{});
+    auto translator = std::make_unique<DiskShardTranslator>("mixed_release", "",
+                                                            std::vector<ResourceUsage>{{200, 0}, {100, 0}, {0, 100}});
+    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                      std::chrono::milliseconds(0), std::chrono::milliseconds(0));
+    for (const cl_uid_t uid : {0, 1, 2}) {
+        auto pin = slot->PinOneCellDirect(nullptr, uid);
+        pin->get_cell_of(uid)->release_allowed = uid == 1;
+    }
+
+    // The first cell covers the memory target in the initial scan, which skips the second cell.
+    const ResourceUsage request{200, 0};
+    ASSERT_TRUE(SemiInlineGet(dlist->ReserveLoadingResourceWithTimeout(request, std::chrono::milliseconds(0))));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{200, 100}));
+    dlist->ReleaseLoadingResource(request);
 }
 
 TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {

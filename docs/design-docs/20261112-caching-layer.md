@@ -60,10 +60,12 @@ Replacing strong ownership with `weak_ptr` changes cleanup responsibilities. If 
 - `private_overhead`: temporary peak resources reserved independently for each request.
 - `shared_overhead`: temporary resources whose entire lifetime is covered by an external shared runtime limiter.
 
-A Translator implementing `AsyncLoadingEstimator` can await independently
-admitted dependencies before the slot reserves resources for the current batch.
-The dependency graph must be acyclic. Re-estimation after a bonus-cell retry
-uses the same interface.
+`Translator::estimated_loading_usage_async()` defaults to calling
+`estimated_loading_usage()` on the awaiting executor. An override can await
+independently admitted dependencies before the slot reserves resources for
+the current batch. The dependency graph must be acyclic. When admission drops
+bonus cells, the slot calls the same method for the smaller batch. This new
+virtual method requires consumers to rebuild against the matching headers.
 
 Estimates must conservatively cover the interval from successful reservation until loading completes or fails, including actual batch concurrency. Final object size alone is not a loading-peak estimate. Temporary batch peaks need not be additive, so a reduced request must be re-estimated. Accounting actual resident usage with `CellByteSize()` does not repair a memory peak that already exceeded the estimate.
 
@@ -90,9 +92,11 @@ their resources cannot be reclaimed. The hook runs under cache locks with no
 pins. Returning false preserves the cell, valid payload and resource charge.
 It must support retry and must never reenter cache operations. Returning true
 permits immediate destruction and refund. Final slot destruction relies on the
-cell destructor. Adding the virtual release hook changes the ListNode vtable;
-consumers must rebuild against the matching library and headers. DList tries other victims after refusal and rechecks actual
-usage after partial progress. A failed limit decrease preserves the old limit.
+cell destructor. Adding the virtual release hook changes the ListNode vtable,
+so consumers must rebuild against the matching library and headers. After a
+refusal, DList can revisit skipped candidates in list order using the actual
+amount reclaimed. Partial reclamation wakes queued requests even if the
+reservation or limit decrease fails. A failed limit decrease preserves the old limit.
 
 DList selects candidates in shared-list order, but recency follows an unpin/touch-window policy rather than moving nodes on every read. Do not infer strict per-access LRU ordering. Pinned nodes cannot be evicted. Batch eviction affects other Slots sharing the domain, so time under the shared lock matters as well as throughput.
 
