@@ -372,6 +372,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                     }
                     try {
                         OpContext background_ctx(token, parent_sequence_id);
+                        background_ctx.runtime_load_priority = OpContext::kLowLoadPriority;
                         // Keep the worker occupied until issued loading work drains.
                         folly::coro::blockingWait(BackgroundWarmup(std::move(slot), background_ctx));
                     } catch (...) {

@@ -47,6 +47,7 @@ struct OpContext {
 
     // Runtime load priority that overrides the translator's cached priority.
     // Maps to proto::common::LoadPriority (milvus-proto): HIGH = 0, LOW = 1.
+    static constexpr int32_t kLowLoadPriority = 1;
     std::optional<int32_t> runtime_load_priority;
 
     // Coalesced-read hint: the field ids (FieldId::get() values) this operation
