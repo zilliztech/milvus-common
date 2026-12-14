@@ -371,8 +371,10 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                         return;
                     }
                     try {
+                        // Matches proto::common::LoadPriority::LOW without a dependency on milvus-proto.
+                        constexpr int32_t kLowLoadPriority = 1;
                         OpContext background_ctx(token, parent_sequence_id);
-                        background_ctx.runtime_load_priority = OpContext::kLowLoadPriority;
+                        background_ctx.runtime_load_priority = kLowLoadPriority;
                         // Keep the worker occupied until issued loading work drains.
                         folly::coro::blockingWait(BackgroundWarmup(std::move(slot), background_ctx));
                     } catch (...) {
