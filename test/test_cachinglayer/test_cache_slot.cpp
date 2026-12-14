@@ -2212,6 +2212,7 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
             shared_call_counter_->fetch_add(1);
         }
         last_ctx_ = ctx;
+        last_priority_ = ctx ? ctx->runtime_load_priority : std::nullopt;
         last_sequence_id_ = ctx ? ctx->sequence_id : 0;
         last_ctx_has_trace_ = false;
         last_trace_id_hex_.reset();
@@ -2273,6 +2274,11 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
         return last_ctx_;
     }
 
+    std::optional<int32_t>
+    LastPriority() const {
+        return last_priority_;
+    }
+
     uint64_t
     LastSequenceId() const {
         return last_sequence_id_;
@@ -2321,6 +2327,7 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
     std::unordered_map<cid_t, int> cid_load_delay_ms_;
     std::atomic<int> get_cells_call_count_ = 0;
     milvus::OpContext* last_ctx_ = nullptr;
+    std::optional<int32_t> last_priority_;
     uint64_t last_sequence_id_ = 0;
     bool last_ctx_has_trace_ = false;
     std::optional<std::string> last_trace_id_hex_;
@@ -2618,6 +2625,7 @@ TEST(AsyncWarmupTest, AsyncWarmupWithoutPoolFallsBackToSync) {
 
     // Verify cells were loaded synchronously
     EXPECT_EQ(translator_ptr->GetCellsCallCount(), 1);
+    EXPECT_FALSE(translator_ptr->LastPriority().has_value());
 }
 
 // Test that async warmup does not capture the caller's ctx (uses its own warmup ctx)
@@ -2895,6 +2903,9 @@ TEST(AsyncWarmupTest, SequenceSurvivesParentDestructionOrAllocatesWithoutParent)
 
         folly::CancellationSource parent_cancel;
         auto parent = has_parent ? std::make_unique<milvus::OpContext>(parent_cancel.getToken()) : nullptr;
+        if (parent) {
+            parent->runtime_load_priority = 0;
+        }
         const auto parent_id = parent ? parent->sequence_id : 0;
         std::promise<void> blocker;
         auto ready = blocker.get_future();
@@ -2907,6 +2918,7 @@ TEST(AsyncWarmupTest, SequenceSurvivesParentDestructionOrAllocatesWithoutParent)
         pool->join();
 
         EXPECT_EQ(translator_ptr->GetCellsCallCount(), 1);
+        EXPECT_EQ(translator_ptr->LastPriority(), 1);
         if (has_parent) {
             EXPECT_EQ(translator_ptr->LastSequenceId(), parent_id);
         } else {
@@ -2933,11 +2945,13 @@ TEST(AsyncWarmupTest, SyncWarmupStillWorks) {
 
     auto op_ctx = std::make_unique<milvus::OpContext>();
 
+    op_ctx->runtime_load_priority = 0;
     // Sync warmup should load cells synchronously (even with prefetch pool provided)
     folly::coro::blockingWait(cache_slot->Warmup(op_ctx.get(), prefetch_pool));
 
     // Cells should be loaded immediately after Warmup returns
     EXPECT_EQ(translator_ptr->GetCellsCallCount(), 1);
+    EXPECT_EQ(translator_ptr->LastPriority(), 0);
     EXPECT_EQ(translator_ptr->GetLastCtx(), op_ctx.get());  // ctx should be passed for sync
 
     // Access should be immediate (no waiting)
