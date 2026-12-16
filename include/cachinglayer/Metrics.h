@@ -282,7 +282,9 @@ struct CacheShardUsageStats {
 class CacheShardUsageMetricEntry;
 
 // RAII handle for one {data_type, shard, storage_type} cache usage series.
-// The collector removes the dynamic Prometheus time series after the last handle is gone.
+// Aggregate disk mode shares a process-lifetime Prometheus Gauge across all
+// shards of a data type. Full mode lazily removes the series after the last
+// handle is gone.
 class CacheShardUsageMetricHandle {
  public:
     ~CacheShardUsageMetricHandle();
@@ -312,11 +314,22 @@ class CacheShardUsageMetricHandle {
     std::shared_ptr<CacheShardUsageMetricEntry> entry_;
 };
 
+// Configure once, before creating the first attributed disk cache slot.
+// Repeating the same mode succeeds; changing a configured or already-used mode
+// fails. Native callers that do not configure a mode retain full metrics.
+bool
+set_cache_shard_disk_usage_metrics_mode(bool aggregate);
+
+bool
+cache_shard_disk_usage_metrics_aggregate();
+
 // Returns nullptr for an empty shard or a storage type other than MEMORY or DISK, leaving the slot unattributed.
 std::unique_ptr<CacheShardUsageMetricHandle>
 create_cache_shard_usage_metric_handle(CellDataType type, const std::string& shard, StorageType storage_type);
 
-// Returns live shard disk and memory usage stats and lazily removes expired metric series.
+// Returns live shard disk and memory usage stats in either mode. In full mode,
+// also lazily removes expired metric series. Aggregate scrapes must not call
+// this function.
 std::vector<CacheShardUsageStats>
 collect_cache_shard_usage_stats();
 
