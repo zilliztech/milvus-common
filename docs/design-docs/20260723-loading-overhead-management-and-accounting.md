@@ -22,7 +22,7 @@ Resident and private overhead must always be reserved per request. Only shared o
 
 For example, ten queued loads may each estimate 256 MiB of transient memory, while a four-worker executor can run only four of them concurrently. Reserving 2.5 GiB of overhead rejects useful work even though the runtime executor bounds the active peak near 1 GiB. Conversely, using a stale or undersized shared bound can admit work without reserving enough capacity in the caching layer.
 
-This design introduces explicit loading-overhead Groups. A Group aggregates active loading demand for one resource dimension and translates that demand into the amount booked by `DList`. The runtime Budget or executor remains external to milvus-common; the Group mirrors its configured concurrency model for admission accounting.
+This design introduces explicit loading-overhead Groups. A Group aggregates active loading demand for one resource dimension and translates that demand into the amount booked by `DList`. The Group mirrors the configured limits of its runtime limiter. That limiter can be the shared `LoadAdmissionController` or a downstream budget or executor.
 
 ### 1.2 Goals
 
@@ -39,7 +39,7 @@ This design introduces explicit loading-overhead Groups. A Group aggregates acti
 
 ### 1.3 Non-Goals
 
-- Owning or enforcing the actual transient-memory Budget.
+- Enforcing the actual transient-memory Budget inside Group or DList accounting.
 - Owning, resizing, or scheduling the actual executor/thread pool.
 - Providing a transactional policy-update protocol with pending policy generations.
 - Guaranteeing strict DList hard-limit consistency during a runtime policy transition.
@@ -128,7 +128,7 @@ CacheSlot
 
 | Component | Owns | Does not own |
 |---|---|---|
-| Policy owner in Milvus | Runtime Budget/executor, serialized configuration updates, and the control-plane copy of the Group Handle | Per-request DList bookkeeping or membership state |
+| Runtime limiter and its policy owner | Budget/executor limits, serialized configuration updates, and the control-plane copy of the Group Handle | Per-request DList bookkeeping or membership state |
 | `Manager` | Public entry points that ask the process-wide DList to create or update a Group | Translator/CacheSlot membership lifetime |
 | `Translator` | Conservative batch estimates and transport of the DList-issued Handle in Meta | Membership registration or runtime policy publication |
 | `CacheSlot` | Stable Handle/config snapshot, DList membership lifetime, and the request Reserve/Release pair | Shared target calculation or Group creation |
@@ -570,6 +570,10 @@ Tightening uses the opposite external ordering:
 
 No pending old policy or generation is retained. The first release after tightening may release more than that request originally caused DList to book because release is aggregate.
 
+When the shared `LoadAdmissionController` limits slot-based loading, it restricts new work immediately and keeps the Group policy large enough to cover already admitted slots. It updates the policy to the configured slot limit once enough work drains. This deferral belongs to the controller; Group reconciliation still follows the reserve and release rules above.
+
+Byte-budget reductions follow the immediate policy update described above by design. Live changes to this budget are rare, so the next Group release can reconcile to the new byte limit while previously admitted work still holds more bytes.
+
 ### 8.4 Update Semantics Table
 
 | Change | External ordering | Immediate Group effect | DList reconciliation |
@@ -693,6 +697,8 @@ Runtime Budget acquisition and executor execution occur outside this transaction
 ---
 
 ## 11. Downstream Integration Patterns
+
+Translators that charge their work to the shared [`LoadAdmissionController`](../../include/cachinglayer/LoadAdmissionController.h) can reuse the corresponding memory and file Group handles from [`LoadOverheadController`](../../include/cachinglayer/LoadOverheadController.h). The host selects the source of those Group limits while loading is quiescent. Translators that run under an independent executor or budget can create their own Groups.
 
 ### 11.1 Transient-Memory Budget
 
