@@ -9,7 +9,7 @@ pull_request_rules:
           - base~=^2\.[0-9]+$
           - base~=^3\.[0-9]+$
 
-      - -status-success=DCO
+      - -check-success=DCO
     actions:
       label:
         remove:
@@ -24,7 +24,7 @@ pull_request_rules:
     conditions:
       # branch condition: in this pull request, the changes are based on any branch referenced by BRANCHES
       - or: *BRANCHES
-      - status-success=DCO
+      - check-success=DCO
     actions:
       label:
         remove:
