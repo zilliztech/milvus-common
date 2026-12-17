@@ -122,8 +122,8 @@ class DList : public std::enable_shared_from_this<DList> {
         }
     }
 
-    // If after evicting all unpinned items, the used_resources_ is still larger than new_limit, false will be returned
-    // and no eviction will be done.
+    // Returns false and preserves the limit if unpinned cells cannot reclaim enough.
+    // Successful reclamations remain effective even if another cell fails to release.
     // Will throw if new_limit is negative.
     bool
     UpdateMaxLimit(const ResourceUsage& new_limit);
@@ -332,7 +332,8 @@ class DList : public std::enable_shared_from_this<DList> {
 
     // Try to evict some items so that the resources of evicted items are larger than expected_eviction.
     // If we cannot achieve the goal, but we can evict min_eviction, we will still perform eviction.
-    // If we cannot even evict min_eviction, nothing will be evicted and false will be returned.
+    // Returns zero if candidates cannot cover min_eviction. Reclamation failures
+    // can produce a smaller nonzero result; callers must recheck actual usage.
     // Must be called under the lock of list_mtx_.
     // Returns the logical amount of resources that are evicted. 0 means no eviction happened.
     ResourceUsage

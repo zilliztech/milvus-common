@@ -28,7 +28,7 @@
 namespace milvus::cachinglayer::internal {
 
 ListNode::NodePin::NodePin(ListNode* node) : node_(node) {
-    // The pin_count_ is incremented in ListNode::pin() before this constructor is called.
+    // The node increments pin_count_ before constructing a pin.
 }
 
 ListNode::NodePin::~NodePin() {
@@ -60,13 +60,13 @@ ListNode::~ListNode() {
 
 bool
 ListNode::manual_evict() {
+    // Resident readers may bypass pinning and retain borrowed cell pointers.
+    if (!evictable_) {
+        return false;
+    }
     std::unique_lock<std::shared_mutex> lock(mtx_);
     switch (state_) {
-        case State::CACHED: {
-            // even if pin_count_ > 0, removeItem is still ok since it can be readded to dlist_ when pin_count_ == 0.
-            dlist_->removeItem(this, loaded_size_);
-            // fall through
-        }
+        case State::CACHED:
         case State::LOADED: {
             if (pin_count_.load() > 0) {
                 LOG_ERROR(
@@ -75,6 +75,12 @@ ListNode::manual_evict() {
                     "aborting eviction.",
                     key());
                 return false;
+            }
+            if (!try_release()) {
+                return false;
+            }
+            if (state_ == State::CACHED) {
+                dlist_->removeItem(this, loaded_size_);
             }
             auto saved_loaded_size = loaded_size_;
             unload();
@@ -103,25 +109,36 @@ ListNode::is_loaded_or_cached() const {
     return state_ == State::LOADED || state_ == State::CACHED;
 }
 
+std::optional<ListNode::NodePin>
+ListNode::try_pin_loaded() {
+    std::shared_lock<std::shared_mutex> lock(mtx_);
+    if (state_ != State::LOADED && state_ != State::CACHED) {
+        return std::nullopt;
+    }
+    return pin_loaded();
+}
+
+ListNode::NodePin
+ListNode::pin_loaded() {
+    const auto old_pin_count = pin_count_.fetch_add(1);
+    if (state_ == State::CACHED && old_pin_count == 0) {
+        dlist_->freezeItem(this, loaded_size_);
+    }
+    return NodePin(this);
+}
+
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin() {
     // must be called with lock acquired, and state must not be NOT_LOADED.
     auto read_op = [this]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
-        // pin the cell now so that we can avoid taking the lock again in deferValue.
-        auto old_pin_count = pin_count_.fetch_add(1);
         switch (state_) {
-            case State::CACHED: {
-                if (old_pin_count == 0) {
-                    // node became inevictable, freeze it if it is in dlist
-                    dlist_->freezeItem(this, loaded_size_);
-                }
-                // fall through
-            }
+            case State::CACHED:
             case State::LOADED: {
-                auto p = NodePin(this);
-                return std::make_pair(false, std::move(p));
+                return std::make_pair(false, pin_loaded());
             }
             case State::LOADING: {
+                // Pin now to avoid taking the lock again in deferValue.
+                pin_count_.fetch_add(1);
                 auto p = NodePin(this);
                 return std::make_pair(false, load_promise_->getSemiFuture().deferValue(
                                                  [p = std::move(p)](auto&&) mutable { return std::move(p); }));
