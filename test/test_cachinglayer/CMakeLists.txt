@@ -43,3 +43,15 @@ endif()
 add_test(NAME cachinglayer_test COMMAND cachinglayer_test)
 
 install(TARGETS cachinglayer_test DESTINATION unittest)
+
+add_executable(test_load_admission_controller test_load_admission_controller.cpp)
+target_link_libraries(test_load_admission_controller PRIVATE
+    GTest::gtest_main
+    milvus-common
+    Threads::Threads
+)
+if(NOT APPLE)
+    target_link_libraries(test_load_admission_controller PRIVATE atomic)
+endif()
+add_test(NAME test_load_admission_controller COMMAND test_load_admission_controller)
+install(TARGETS test_load_admission_controller DESTINATION unittest)
