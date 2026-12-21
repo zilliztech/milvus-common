@@ -93,8 +93,8 @@ LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
     GetInstance().SetCapacityBytes(bytes);
 }
 
-LoadAdmissionPriority
-LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadAdmissionPriority fallback) noexcept {
+LoadSchedulingPriority
+LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadSchedulingPriority fallback) noexcept {
     if (ctx == nullptr || !ctx->runtime_load_priority) {
         return fallback;
     }
@@ -103,9 +103,9 @@ LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadAdmissionPrio
     constexpr int32_t kUrgent = 2;
     const auto runtime_priority = *ctx->runtime_load_priority;
     if (runtime_priority == kUrgent) {
-        return LoadAdmissionPriority::Urgent;
+        return LoadSchedulingPriority::Urgent;
     }
-    return runtime_priority == kHigh ? LoadAdmissionPriority::High : LoadAdmissionPriority::Low;
+    return runtime_priority == kHigh ? LoadSchedulingPriority::High : LoadSchedulingPriority::Low;
 }
 
 folly::coro::Future<LoadAdmissionLease>
@@ -118,7 +118,7 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
 }
 
 folly::coro::Future<LoadAdmissionLease>
-LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const LoadAdmissionPriority priority,
+LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
                                       const folly::CancellationToken& cancellation_token, uint64_t sequence_id) {
     if (sequence_id == 0) {
         sequence_id = std::numeric_limits<uint64_t>::max();
@@ -188,13 +188,13 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
 }
 
 void
-LoadAdmissionController::Acquire(const LoadAdmissionRequest request, const LoadAdmissionPriority priority) {
+LoadAdmissionController::Acquire(const LoadAdmissionRequest request, const LoadSchedulingPriority priority) {
     const bool admitted = AcquireUntil(request, priority, {});
     AssertInfo(admitted, "Blocking load admission was not admitted");
 }
 
 bool
-LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const LoadAdmissionPriority priority,
+LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
                                       const folly::CancellationToken& cancellation_token) {
     PendingResolution resolution;
     bool admitted = false;
@@ -255,7 +255,7 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
 }
 
 bool
-LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, const LoadAdmissionPriority priority) {
+LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, const LoadSchedulingPriority priority) {
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
@@ -507,7 +507,7 @@ LoadAdmissionController::SelectPriorityLocked(size_t candidate) {
 }
 
 bool
-LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadAdmissionPriority priority,
+LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority priority,
                                                    const LoadAdmissionRequest request, const uint64_t sequence_id) {
     if (!CanAcquireCapacityLocked(request)) {
         return false;
@@ -525,7 +525,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadAdmissionPriority p
 }
 
 void
-LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadAdmissionPriority priority) {
+LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadSchedulingPriority priority) {
     auto& queue = pending_[static_cast<size_t>(priority)];
     const auto position = prepared.begin();
     const auto pending = position->second;
@@ -607,9 +607,9 @@ LoadAdmissionController::ResolvePending(PendingResolution resolution) {
 void
 LoadAdmissionController::ObserveQueueWait(const PendingAdmission& pending, const Clock::time_point finished_at) {
     using namespace monitor;
-    const bool high = pending.priority == LoadAdmissionPriority::High;
+    const bool high = pending.priority == LoadSchedulingPriority::High;
     const bool admitted = pending.state == PendingAdmission::State::Admitted;
-    auto& histogram = pending.priority == LoadAdmissionPriority::Urgent
+    auto& histogram = pending.priority == LoadSchedulingPriority::Urgent
                           ? (admitted ? internal_load_admission_queue_wait_seconds_urgent_admitted
                                       : internal_load_admission_queue_wait_seconds_urgent_cancelled)
                       : high ? (admitted ? internal_load_admission_queue_wait_seconds_high_admitted

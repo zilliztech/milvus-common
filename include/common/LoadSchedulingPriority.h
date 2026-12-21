@@ -16,13 +16,13 @@
 
 #pragma once
 
-namespace milvus::cachinglayer {
+namespace milvus {
 
 // The order matches the scheduling weights and pending queues.
-enum class LoadAdmissionPriority {
+enum class LoadSchedulingPriority {
     Urgent,
     High,
     Low,
 };
 
-}  // namespace milvus::cachinglayer
+}  // namespace milvus

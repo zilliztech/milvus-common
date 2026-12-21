@@ -702,11 +702,11 @@ Translators that charge their work to the shared [`LoadAdmissionController`](../
 
 Use `AcquireAsync(request, ctx)` when the operation context supplies the scheduling inputs. The controller reads the context during the call and forwards its priority, cancellation token and sequence ID to the explicit overload. It does not retain the context pointer. A null context uses High priority, an empty token and sequence ID `0` (unsequenced).
 
-`LoadAdmissionController::ResolvePriority(ctx, fallback)` returns the fallback when the context is null or `runtime_load_priority` is unset. The fallback defaults to High, which is what `AcquireAsync(request, ctx)` uses. An explicit `0` selects High and the runtime-only Search override `2` selects Urgent. All other values, including `1`, select Low. These values differ from the `LoadAdmissionPriority` queue indices, which follow Urgent, High, Low order.
+`LoadAdmissionController::ResolvePriority(ctx, fallback)` returns the fallback when the context is null or `runtime_load_priority` is unset. The fallback defaults to High, which is what `AcquireAsync(request, ctx)` uses. An explicit `0` selects High and the runtime-only Search override `2` selects Urgent. All other values, including `1`, select Low. These values differ from the [`milvus::LoadSchedulingPriority`](../../include/common/LoadSchedulingPriority.h) queue indices, which follow Urgent, High, Low order.
 
 Callers with a configured fallback priority or a separate cancellation token can pass the result of `ResolvePriority` to `AcquireAsync(request, priority, token, sequence_id)`. The token defaults to an empty token and the sequence ID defaults to `0`.
 
-Rebuild callers compiled against the former two-priority controller. The numeric priority values have changed and the four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
+Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Its numeric values have changed and the four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
