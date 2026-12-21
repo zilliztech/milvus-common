@@ -46,7 +46,7 @@ struct OpContext {
     folly::CancellationToken cancellation_token;
 
     // Runtime load priority that overrides the translator's cached priority.
-    // Maps to proto::common::LoadPriority (milvus-proto): HIGH = 0, LOW = 1.
+    // HIGH (0) and LOW (1) match milvus-proto. Urgent (2) is a runtime-only Search override.
     std::optional<int32_t> runtime_load_priority;
 
     // Coalesced-read hint: the field ids (FieldId::get() values) this operation

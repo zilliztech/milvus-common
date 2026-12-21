@@ -25,6 +25,7 @@
 #include "cachinglayer/LoadAdmissionMetrics.h"
 #include "cachinglayer/LoadOverheadController.h"
 #include "common/EasyAssert.h"
+#include "common/OpContext.h"
 #include "folly/OperationCancelled.h"
 #include "log/Log.h"
 #include "syncpoint/sync_point.h"
@@ -90,6 +91,24 @@ LoadAdmissionController::GetInstance() {
 void
 LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
     GetInstance().SetCapacityBytes(bytes);
+}
+
+folly::coro::Future<LoadAdmissionLease>
+LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const OpContext* ctx) {
+    if (ctx == nullptr) {
+        return AcquireAsync(request, LoadAdmissionPriority::High);
+    }
+    // OpContext uses the wire priorities plus a runtime-only Urgent override.
+    constexpr int32_t kHigh = 0;
+    constexpr int32_t kUrgent = 2;
+    const auto runtime_priority = ctx->runtime_load_priority.value_or(kHigh);
+    auto priority = LoadAdmissionPriority::Low;
+    if (runtime_priority == kUrgent) {
+        priority = LoadAdmissionPriority::Urgent;
+    } else if (runtime_priority == kHigh) {
+        priority = LoadAdmissionPriority::High;
+    }
+    return AcquireAsync(request, priority, ctx->cancellation_token, ctx->sequence_id);
 }
 
 folly::coro::Future<LoadAdmissionLease>

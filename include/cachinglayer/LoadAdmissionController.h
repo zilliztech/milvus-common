@@ -30,6 +30,10 @@
 #include "folly/coro/Promise.h"
 #include "folly/synchronization/Baton.h"
 
+namespace milvus {
+struct OpContext;
+}  // namespace milvus
+
 namespace milvus::cachinglayer {
 
 // Resources reserved together for one load operation. All current production
@@ -95,6 +99,11 @@ class LoadAdmissionController {
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
     AcquireAsync(LoadAdmissionRequest request, LoadAdmissionPriority priority,
                  const folly::CancellationToken& cancellation_token = {}, uint64_t sequence_id = 0);
+
+    // Reads priority, cancellation and sequence during the call. A null context
+    // submits an unsequenced High request with no caller cancellation token.
+    [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
+    AcquireAsync(LoadAdmissionRequest request, const OpContext* ctx);
 
     // Blocks until the requested reservation is admitted. The caller must not
     // hold inflight work whose completion is needed to release budget.

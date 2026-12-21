@@ -700,9 +700,13 @@ Runtime Budget acquisition and executor execution occur outside this transaction
 
 Translators that charge their work to the shared [`LoadAdmissionController`](../../include/cachinglayer/LoadAdmissionController.h) can reuse the corresponding memory and file Group handles from [`LoadOverheadController`](../../include/cachinglayer/LoadOverheadController.h). The host selects the source of those Group limits while loading is quiescent. Translators that run under an independent executor or budget can create their own Groups.
 
-Pass the operation sequence as the fourth argument to `AcquireAsync(request, priority, token, sequence_id)`. The token defaults to an empty cancellation token and the sequence ID defaults to `0` (unsequenced). Use named `LoadAdmissionPriority` values when translating from a wire priority. The enum indexes the queues in Urgent, High, Low order.
+Use `AcquireAsync(request, ctx)` when the operation context supplies the scheduling inputs. The controller reads the context during the call and forwards its priority, cancellation token and sequence ID to the explicit overload. It does not retain the context pointer. A null context uses High priority, an empty token and sequence ID `0` (unsequenced).
 
-Rebuild callers compiled against the former two-priority controller. The numeric priority values have changed and the single four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing two- and three-argument calls still compile using the defaults.
+An unset `runtime_load_priority` or `0` selects High. The runtime-only Search override `2` selects Urgent. All other values, including `1`, select Low. These values differ from the `LoadAdmissionPriority` queue indices, which follow Urgent, High, Low order.
+
+Callers with a configured fallback priority or a separate cancellation token can use `AcquireAsync(request, priority, token, sequence_id)` directly. The token defaults to an empty token and the sequence ID defaults to `0`.
+
+Rebuild callers compiled against the former two-priority controller. The numeric priority values have changed and the four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 

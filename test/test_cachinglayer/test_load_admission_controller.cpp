@@ -35,6 +35,7 @@
 #include "cachinglayer/LoadOverheadController.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/lrucache/DList.h"
+#include "common/OpContext.h"
 #include "common/PrometheusClient.h"
 #include "folly/CancellationToken.h"
 #include "folly/OperationCancelled.h"
@@ -764,6 +765,49 @@ TEST_F(LoadAdmissionControllerAsyncTest, ImmediateAdmissionWakesNextQuotaClass) 
     folly::coro::blockingWait(std::move(older)).Release();
     cancel.requestCancellation();
     EXPECT_THROW(folly::coro::blockingWait(std::move(blocked)), folly::OperationCancelled);
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, OpContextDispatchesPriorityAndSequence) {
+    budget_.SetCapacitySlots(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    OpContext low_ctx({}, 1);
+    low_ctx.runtime_load_priority = 1;
+    OpContext high_ctx({}, 20);
+    high_ctx.runtime_load_priority = 0;
+    const OpContext default_ctx({}, 10);
+    OpContext urgent_ctx({}, 30);
+    urgent_ctx.runtime_load_priority = 2;
+
+    auto low = budget_.AcquireAsync({0, 1}, &low_ctx);
+    auto unsequenced = budget_.AcquireAsync({0, 1}, nullptr);
+    auto high = budget_.AcquireAsync({0, 1}, &high_ctx);
+    auto middle = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High, {}, 15);
+    auto earlier = budget_.AcquireAsync({0, 1}, &default_ctx);
+    auto urgent = budget_.AcquireAsync({0, 1}, &urgent_ctx);
+
+    running.Release();
+    for (auto* next : {&urgent, &earlier, &middle, &high, &unsequenced, &low}) {
+        ASSERT_TRUE(next->isReady());
+        folly::coro::blockingWait(std::move(*next)).Release();
+    }
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, OpContextForwardsCancellationWithoutRetainingContext) {
+    budget_.SetCapacityBytes(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, nullptr));
+    folly::CancellationSource cancel;
+    auto waiting = [&] {
+        const OpContext ctx(cancel.getToken());
+        return budget_.AcquireAsync({1, 1}, &ctx);
+    }();
+    ASSERT_FALSE(waiting.isReady());
+    cancel.requestCancellation();
+    ASSERT_TRUE(waiting.isReady());
+    EXPECT_THROW(folly::coro::blockingWait(std::move(waiting)), folly::OperationCancelled);
+
+    running.Release();
+    const OpContext cancelled(cancel.getToken());
+    EXPECT_THROW(folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, &cancelled)), folly::OperationCancelled);
 }
 
 TEST_F(LoadAdmissionControllerAsyncTest, OrdersSequencesAndCancelsSortedWaiter) {
