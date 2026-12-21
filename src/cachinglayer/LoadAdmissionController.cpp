@@ -93,20 +93,26 @@ LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
     GetInstance().SetCapacityBytes(bytes);
 }
 
-folly::coro::Future<LoadAdmissionLease>
-LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const OpContext* ctx) {
-    if (ctx == nullptr) {
-        return AcquireAsync(request, LoadAdmissionPriority::High);
+LoadAdmissionPriority
+LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadAdmissionPriority fallback) noexcept {
+    if (ctx == nullptr || !ctx->runtime_load_priority) {
+        return fallback;
     }
     // OpContext uses the wire priorities plus a runtime-only Urgent override.
     constexpr int32_t kHigh = 0;
     constexpr int32_t kUrgent = 2;
-    const auto runtime_priority = ctx->runtime_load_priority.value_or(kHigh);
-    auto priority = LoadAdmissionPriority::Low;
+    const auto runtime_priority = *ctx->runtime_load_priority;
     if (runtime_priority == kUrgent) {
-        priority = LoadAdmissionPriority::Urgent;
-    } else if (runtime_priority == kHigh) {
-        priority = LoadAdmissionPriority::High;
+        return LoadAdmissionPriority::Urgent;
+    }
+    return runtime_priority == kHigh ? LoadAdmissionPriority::High : LoadAdmissionPriority::Low;
+}
+
+folly::coro::Future<LoadAdmissionLease>
+LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const OpContext* ctx) {
+    const auto priority = ResolvePriority(ctx);
+    if (ctx == nullptr) {
+        return AcquireAsync(request, priority);
     }
     return AcquireAsync(request, priority, ctx->cancellation_token, ctx->sequence_id);
 }

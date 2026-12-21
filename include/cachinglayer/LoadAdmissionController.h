@@ -94,6 +94,10 @@ class LoadAdmissionController {
     static void
     SetLoadTransientBudgetBytes(size_t bytes);
 
+    // Use the fallback only when the context or its runtime priority is absent.
+    [[nodiscard]] static LoadAdmissionPriority
+    ResolvePriority(const OpContext* ctx, LoadAdmissionPriority fallback = LoadAdmissionPriority::High) noexcept;
+
     // Asynchronously waits for a cancellable RAII reservation. A zero sequence
     // ID places the request after numbered loads in the same priority class.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>

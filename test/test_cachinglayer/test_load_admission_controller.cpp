@@ -767,6 +767,24 @@ TEST_F(LoadAdmissionControllerAsyncTest, ImmediateAdmissionWakesNextQuotaClass) 
     EXPECT_THROW(folly::coro::blockingWait(std::move(blocked)), folly::OperationCancelled);
 }
 
+TEST(LoadAdmissionPriorityTest, ResolvePriorityUsesFallbackOnlyWithoutRuntimePriority) {
+    using Priority = LoadAdmissionPriority;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(nullptr), Priority::High);
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(nullptr, Priority::Low), Priority::Low);
+
+    OpContext ctx;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::High);
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::Low);
+    ctx.runtime_load_priority = 0;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::High);
+    ctx.runtime_load_priority = 1;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::Low);
+    ctx.runtime_load_priority = 2;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::Urgent);
+    ctx.runtime_load_priority = 99;
+    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::Low);
+}
+
 TEST_F(LoadAdmissionControllerAsyncTest, OpContextDispatchesPriorityAndSequence) {
     budget_.SetCapacitySlots(1);
     auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
