@@ -700,6 +700,26 @@ Runtime Budget acquisition and executor execution occur outside this transaction
 
 Translators that charge their work to the shared [`LoadAdmissionController`](../../include/cachinglayer/LoadAdmissionController.h) can reuse the corresponding memory and file Group handles from [`LoadOverheadController`](../../include/cachinglayer/LoadOverheadController.h). The host selects the source of those Group limits while loading is quiescent. Translators that run under an independent executor or budget can create their own Groups.
 
+Use `AcquireAsync(request, ctx)` when the operation context supplies the scheduling inputs. The controller reads the context during the call and forwards its priority, cancellation token and sequence ID to the explicit overload. It does not retain the context pointer. A null context uses High priority, an empty token and sequence ID `0` (unsequenced).
+
+`OpContext::runtime_load_priority` holds an optional [`milvus::LoadSchedulingPriority`](../../include/common/LoadSchedulingPriority.h). High (0) and Low (1) match the wire values. Urgent (2) is a runtime-only Search override. The controller maps these values to queues in Urgent, High, Low order, which is also the order of the scheduling weights and queue metrics.
+
+`LoadAdmissionController::ResolvePriority(ctx, fallback)` returns the runtime priority when present. A null context or an unset priority uses the fallback. The default is High, which is what `AcquireAsync(request, ctx)` uses.
+
+Callers with a configured fallback priority or a separate cancellation token can pass the result of `ResolvePriority` to `AcquireAsync(request, priority, token, sequence_id)`. The token defaults to an empty token and the sequence ID defaults to `0`.
+
+Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Assign enum values to the optional runtime priority. The four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
+
+The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
+
+When admission or cancellation empties the last queue, the next round starts with the full Urgent quota. Requests admitted while all queues are empty leave that quota intact.
+
+If the head of the selected queue cannot fit, the queue keeps its turn without spending quota. Other priorities wait even if their requests would fit. A request with an earlier sequence in the same queue can still use available capacity and consume the turn.
+
+For example, with weights `1:1:1` and 5 bytes free, a High request for 8 bytes (sequence 20) blocks a Low request for 1 byte. If a High request for 1 byte (sequence 10) arrives, it takes the High turn. The controller can then admit the Low request while sequence 20 is still waiting.
+
+The host can update the weights with `SetSchedulingWeights` and must call `NotifyCapacityUpdated` after releasing its configuration locks. The latter can resume admitted waiters inline. These weights change admission order only. The slot and transient byte limits still apply to every priority.
+
 ### 11.1 Transient-Memory Budget
 
 ```cpp

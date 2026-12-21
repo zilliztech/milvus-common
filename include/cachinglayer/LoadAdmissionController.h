@@ -16,22 +16,25 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
-#include <list>
+#include <cstdint>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 
+#include "common/LoadSchedulingPriority.h"
 #include "folly/CancellationToken.h"
 #include "folly/coro/Promise.h"
 #include "folly/synchronization/Baton.h"
 
-namespace milvus::cachinglayer {
+namespace milvus {
+struct OpContext;
+}  // namespace milvus
 
-enum class LoadAdmissionPriority {
-    High,
-    Low,
-};
+namespace milvus::cachinglayer {
 
 // Resources reserved together for one load operation. All current production
 // callers request one slot per window, batch, or stream slice.
@@ -73,8 +76,12 @@ class LoadAdmissionLease {
 // Jointly admits transient bytes and slots held by submitted load work. Zero
 // capacity disables that dimension's limit. Oversized byte requests may run
 // when no other bytes are reserved, but must still satisfy the slot limit.
-// High priority precedes low priority; each class is FIFO. Sustained high
-// priority traffic may starve low priority work. Waiters reserve neither resource.
+// Urgent/High/Low use weighted request-count rounds (default 32:8:1).
+// Within each class, numbered requests are admitted in sequence order with FIFO ties,
+// followed by unsequenced requests. Empty classes forfeit their remaining quota.
+// If the head cannot fit, its class keeps the turn. An earlier sequence in that
+// class can still use the turn, so individual requests may starve.
+// Waiters reserve neither resource.
 // A weighted request above the total slot capacity waits for a capacity increase
 // or cancellation; callers must size requests to permit progress.
 class LoadAdmissionController {
@@ -87,25 +94,35 @@ class LoadAdmissionController {
     static void
     SetLoadTransientBudgetBytes(size_t bytes);
 
-    // Asynchronously waits for a cancellable RAII reservation.
+    // Use the fallback only when the context or its runtime priority is absent.
+    [[nodiscard]] static LoadSchedulingPriority
+    ResolvePriority(const OpContext* ctx, LoadSchedulingPriority fallback = LoadSchedulingPriority::High) noexcept;
+
+    // Asynchronously waits for a cancellable RAII reservation. A zero sequence
+    // ID places the request after numbered loads in the same priority class.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
-    AcquireAsync(LoadAdmissionRequest request, LoadAdmissionPriority priority,
-                 const folly::CancellationToken& cancellation_token = {});
+    AcquireAsync(LoadAdmissionRequest request, LoadSchedulingPriority priority,
+                 const folly::CancellationToken& cancellation_token = {}, uint64_t sequence_id = 0);
+
+    // Reads priority, cancellation and sequence during the call. A null context
+    // submits an unsequenced High request with no caller cancellation token.
+    [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
+    AcquireAsync(LoadAdmissionRequest request, const OpContext* ctx);
 
     // Blocks until the requested reservation is admitted. The caller must not
     // hold inflight work whose completion is needed to release budget.
     void
-    Acquire(LoadAdmissionRequest request, LoadAdmissionPriority priority);
+    Acquire(LoadAdmissionRequest request, LoadSchedulingPriority priority);
 
     // Blocks until admitted or cancelled. False means neither resource was reserved.
     [[nodiscard]] bool
-    AcquireUntil(LoadAdmissionRequest request, LoadAdmissionPriority priority,
+    AcquireUntil(LoadAdmissionRequest request, LoadSchedulingPriority priority,
                  const folly::CancellationToken& cancellation_token);
 
     // Attempts immediate admission without waiting; refill loops use this to
     // avoid blocking while they still own inflight work.
     [[nodiscard]] bool
-    TryAcquire(LoadAdmissionRequest request, LoadAdmissionPriority priority);
+    TryAcquire(LoadAdmissionRequest request, LoadSchedulingPriority priority);
 
     // Releases exactly the request associated with a successful blocking or
     // TryAcquire admission. Never release a reservation also owned by a lease.
@@ -138,6 +155,12 @@ class LoadAdmissionController {
     [[nodiscard]] bool
     ConfigureOverhead(bool use_admission_limits, size_t executor_slots);
 
+    // Set Urgent, High and Low weights and restart the round. Zero in any
+    // position restores the defaults. Call NotifyCapacityUpdated after
+    // releasing host configuration locks, since waiters may resume inline.
+    void
+    SetSchedulingWeights(std::array<size_t, 3> weights);
+
     // Re-evaluates pending admissions after an external capacity change.
     void
     NotifyCapacityUpdated();
@@ -150,7 +173,7 @@ class LoadAdmissionController {
  private:
     using Clock = std::chrono::steady_clock;
     struct PendingAdmission;
-    using PendingQueue = std::list<std::shared_ptr<PendingAdmission>>;
+    using PendingQueue = std::multimap<uint64_t, std::shared_ptr<PendingAdmission>>;
 
     struct PendingAdmission {
         enum class State {
@@ -171,7 +194,7 @@ class LoadAdmissionController {
         PendingQueue::iterator queue_position{};
         // Initialized only on enqueue, then immutable until resolution.
         Clock::time_point queued_at{};
-        LoadAdmissionPriority priority{LoadAdmissionPriority::High};
+        LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     };
 
     struct PendingResolution {
@@ -198,11 +221,20 @@ class LoadAdmissionController {
     CanAcquireCapacityLocked(LoadAdmissionRequest request) const;
 
     [[nodiscard]] bool
-    CanAdmitImmediatelyLocked(LoadAdmissionPriority priority, LoadAdmissionRequest request) const;
+    CanAdmitImmediatelyLocked(LoadSchedulingPriority priority, LoadAdmissionRequest request,
+                              uint64_t sequence_id = std::numeric_limits<uint64_t>::max());
+
+    // Includes an optional immediate candidate; returns 3 when all queues are empty.
+    size_t
+    SelectPriorityLocked(size_t candidate = 3);
+
+    // Returns true when all queues are empty and the round was reset.
+    bool
+    ResetRoundIfIdleLocked();
 
     // Transfers the single node prepared outside mu_ into its priority queue.
     void
-    EnqueuePendingLocked(PendingQueue& prepared, LoadAdmissionPriority priority);
+    EnqueuePendingLocked(PendingQueue& prepared, LoadSchedulingPriority priority);
 
     // Accounts for resources after the caller has checked joint capacity.
     void
@@ -239,8 +271,11 @@ class LoadAdmissionController {
     size_t capacity_bytes_{0};
     size_t capacity_slots_{0};
     bool slot_policy_update_pending_{false};
-    PendingQueue high_pending_;
-    PendingQueue low_pending_;
+    static constexpr std::array<size_t, 3> kDefaultWeights{32, 8, 1};
+    std::array<PendingQueue, 3> pending_;
+    std::array<size_t, 3> weights_ = kDefaultWeights;
+    size_t next_priority_{0};
+    size_t remaining_{kDefaultWeights[0]};
 };
 
 }  // namespace milvus::cachinglayer

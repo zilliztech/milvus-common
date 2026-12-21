@@ -81,8 +81,9 @@ Asynchronous API contracts also matter:
 
 - `PinCells()` retains the Slot and resolved IDs in its future. Loading starts when the future is awaited or driven. A borrowed `OpContext` must outlive completion.
 - The default `get_cells_async()` calls synchronous `get_cells()`; it does not automatically offload blocking I/O. Overrides must await/offload appropriately and drain issued work before returning or throwing.
+- Translators using [shared load admission](20260723-loading-overhead-management-and-accounting.md#11-downstream-integration-patterns) can pass an `OpContext` pointer to `LoadAdmissionController::AcquireAsync(request, ctx)` or supply priority, cancellation token and sequence ID explicitly. Its future yields a lease that holds bytes and slots until release or destruction. Cancellation before admission completes the future with `folly::OperationCancelled` and leaves no reservation.
 - `Pin*Direct()` and synchronous creation block. Do not occupy an executor needed by the load itself, which can exhaust the workers required for progress.
-- Call Warmup once before ordinary pinning. Background warmup overrides the runtime load priority to LOW for priority-aware translators. It uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution with the caller's priority.
+- Call Warmup once before ordinary pinning. Background warmup sets `OpContext::runtime_load_priority` to `LoadSchedulingPriority::Low` for priority-aware translators. It uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution with the caller's priority.
 
 ## 6. Prefer CacheSlot When Integrating with LRU
 
