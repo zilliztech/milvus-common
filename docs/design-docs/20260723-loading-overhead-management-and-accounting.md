@@ -700,6 +700,10 @@ Runtime Budget acquisition and executor execution occur outside this transaction
 
 Translators that charge their work to the shared [`LoadAdmissionController`](../../include/cachinglayer/LoadAdmissionController.h) can reuse the corresponding memory and file Group handles from [`LoadOverheadController`](../../include/cachinglayer/LoadOverheadController.h). The host selects the source of those Group limits while loading is quiescent. Translators that run under an independent executor or budget can create their own Groups.
 
+The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order. A selected head that cannot fit retains its turn until capacity permits admission or the request is cancelled.
+
+The host can update the weights with `SetSchedulingWeights` and must call `NotifyCapacityUpdated` after releasing its configuration locks. The latter can resume admitted waiters inline. These weights change admission order only. The slot and transient byte limits still apply to every priority.
+
 ### 11.1 Transient-Memory Budget
 
 ```cpp

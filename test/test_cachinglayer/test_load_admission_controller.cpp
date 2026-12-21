@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <algorithm>
+#include <array>
 #include <barrier>
 #include <chrono>
 #include <cstddef>
@@ -102,6 +103,7 @@ class LoadAdmissionControllerAsyncTest : public testing::Test {
 
     void
     TearDown() override {
+        budget_.SetSchedulingWeights({32, 8, 1});
         budget_.SetCapacityBytes(0);
         budget_.SetCapacitySlots(0);
         EXPECT_TRUE(budget_.ConfigureOverhead(false, 0));
@@ -270,23 +272,29 @@ TEST_F(LoadAdmissionControllerAsyncTest, MetricsTrackQueueAgeAndOutcomes) {
     const auto before = ScrapeAdmissionMetrics();
     auto running = folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High));
     folly::CancellationSource cancellation;
+    auto urgent_cancelled = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::Urgent, cancellation.getToken());
     auto high_cancelled = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High, cancellation.getToken());
     auto low_cancelled = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::Low, cancellation.getToken());
+    auto urgent_admitted = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::Urgent);
     auto high_admitted = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High);
     auto low_admitted = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::Low);
     const auto queued = ScrapeAdmissionMetrics();
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const auto aged = ScrapeAdmissionMetrics();
-    for (const auto priority : {"priority=\"high\"", "priority=\"low\""}) {
+    for (const auto priority : {"priority=\"urgent\"", "priority=\"high\"", "priority=\"low\""}) {
         EXPECT_EQ(FindAdmissionSample(queued, "pending_requests", {priority}), 2);
         const auto first = FindAdmissionSample(queued, "oldest_wait_seconds", {priority});
         const auto second = FindAdmissionSample(aged, "oldest_wait_seconds", {priority});
         EXPECT_TRUE(first.has_value() && second.has_value() && *second > *first);
     }
     cancellation.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(urgent_cancelled)), folly::OperationCancelled);
     EXPECT_THROW(folly::coro::blockingWait(std::move(high_cancelled)), folly::OperationCancelled);
     EXPECT_THROW(folly::coro::blockingWait(std::move(low_cancelled)), folly::OperationCancelled);
     running.Release();
+    auto urgent_lease = folly::coro::blockingWait(std::move(urgent_admitted));
+    EXPECT_FALSE(high_admitted.isReady());
+    urgent_lease.Release();
     auto high_lease = folly::coro::blockingWait(std::move(high_admitted));
     EXPECT_FALSE(low_admitted.isReady());
     high_lease.Release();
@@ -294,7 +302,7 @@ TEST_F(LoadAdmissionControllerAsyncTest, MetricsTrackQueueAgeAndOutcomes) {
     low_lease.Release();
 
     const auto after = ScrapeAdmissionMetrics();
-    for (const auto priority : {"priority=\"high\"", "priority=\"low\""}) {
+    for (const auto priority : {"priority=\"urgent\"", "priority=\"high\"", "priority=\"low\""}) {
         EXPECT_EQ(FindAdmissionSample(after, "pending_requests", {priority}), 0);
         EXPECT_EQ(FindAdmissionSample(after, "oldest_wait_seconds", {priority}), 0);
         for (const auto outcome : {"outcome=\"admitted\"", "outcome=\"cancelled\""}) {
@@ -549,6 +557,222 @@ TEST_F(LoadAdmissionControllerAsyncTest, LeaseDestructorReleasesBudget) {
 
     EXPECT_TRUE(budget_.TryAcquire({1, 1}, LoadAdmissionPriority::High));
     budget_.Release({1, 1});
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, WeightedRoundsIncludeUrgent) {
+    budget_.SetCapacitySlots(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+
+    constexpr std::array priorities{LoadAdmissionPriority::Urgent, LoadAdmissionPriority::High,
+                                    LoadAdmissionPriority::Low};
+    for (const auto weights :
+         {std::array<size_t, 3>{32, 8, 1}, std::array<size_t, 3>{2, 3, 1}, std::array<size_t, 3>{1, 1, 1}}) {
+        budget_.SetSchedulingWeights(weights);
+        std::array<std::vector<AsyncAcquireReturn>, 3> pending;
+        for (size_t priority = 0; priority < 3; ++priority) {
+            for (size_t i = 0; i < weights[priority] * 2; ++i) {
+                pending[priority].push_back(budget_.AcquireAsync({0, 1}, priorities[priority], {}, i + 1));
+            }
+        }
+        std::array<size_t, 3> next{};
+        running.Release();
+        for (int round = 0; round < 2; ++round) {
+            for (size_t priority = 0; priority < 3; ++priority) {
+                for (size_t i = 0; i < weights[priority]; ++i) {
+                    for (size_t other = 0; other < 3; ++other) {
+                        if (next[other] < pending[other].size()) {
+                            EXPECT_EQ(pending[other][next[other]].isReady(), other == priority);
+                        }
+                    }
+                    running = folly::coro::blockingWait(std::move(pending[priority][next[priority]++]));
+                    if (round != 1 || priority != 2 || i != weights[2] - 1) {
+                        running.Release();
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, CancelDoesNotSpendUrgentQuota) {
+    budget_.SetSchedulingWeights({1, 1, 1});
+
+    budget_.SetCapacitySlots(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    folly::CancellationSource cancel;
+    auto cancelled = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, cancel.getToken(), 1);
+    auto urgent = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 2);
+    auto high = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High);
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(cancelled)), folly::OperationCancelled);
+    running.Release();
+    EXPECT_TRUE(urgent.isReady());
+    EXPECT_FALSE(high.isReady());
+    folly::coro::blockingWait(std::move(urgent)).Release();
+    EXPECT_TRUE(high.isReady());
+    folly::coro::blockingWait(std::move(high)).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, SelectedHeadRetainsTurnUntilCapacityOrCancellation) {
+    budget_.SetSchedulingWeights({1, 1, 1});
+
+    budget_.SetCapacitySlots(2);
+    budget_.SetCapacityBytes(10);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({10, 1}, LoadAdmissionPriority::High));
+    folly::CancellationSource cancel;
+    auto urgent = budget_.AcquireAsync({1, 2}, LoadAdmissionPriority::Urgent, cancel.getToken(), 1);
+    auto high = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High);
+    budget_.NotifyCapacityUpdated();
+    EXPECT_FALSE(urgent.isReady());
+    EXPECT_FALSE(high.isReady());
+    EXPECT_FALSE(budget_.TryAcquire({0, 1}, LoadAdmissionPriority::Low));
+    // Cancelling the resource-blocked selected head makes another class runnable.
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(urgent)), folly::OperationCancelled);
+    EXPECT_TRUE(high.isReady());
+    auto high_lease = folly::coro::blockingWait(std::move(high));
+    auto low = budget_.AcquireAsync({11, 2}, LoadAdmissionPriority::Low);
+    running.Release();
+    EXPECT_FALSE(low.isReady());  // Oversize bytes still obey the joint slot limit.
+    high_lease.Release();
+    EXPECT_TRUE(low.isReady());
+    folly::coro::blockingWait(std::move(low)).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, UrgentSequenceAndFifoSurviveCancellation) {
+    budget_.SetCapacitySlots(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    auto later = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 20);
+    auto first = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 10);
+    folly::CancellationSource cancel;
+    auto cancelled = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, cancel.getToken(), 10);
+    auto tie = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 10);
+    auto unspecified = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(cancelled)), folly::OperationCancelled);
+    running.Release();
+    EXPECT_TRUE(first.isReady());
+    EXPECT_FALSE(tie.isReady());
+    folly::coro::blockingWait(std::move(first)).Release();
+    EXPECT_TRUE(tie.isReady());
+    EXPECT_FALSE(later.isReady());
+    folly::coro::blockingWait(std::move(tie)).Release();
+    EXPECT_TRUE(later.isReady());
+    EXPECT_FALSE(unspecified.isReady());
+    folly::coro::blockingWait(std::move(later)).Release();
+    EXPECT_TRUE(unspecified.isReady());
+    folly::coro::blockingWait(std::move(unspecified)).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, EmptyUrgentClassKeepsHighLowShares) {
+    budget_.SetCapacitySlots(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    std::vector<AsyncAcquireReturn> high;
+    for (int i = 0; i < 9; ++i) {
+        high.push_back(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    }
+    auto low = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Low);
+    running.Release();
+    for (int i = 0; i < 8; ++i) {
+        EXPECT_TRUE(high[i].isReady());
+        EXPECT_FALSE(low.isReady());
+        folly::coro::blockingWait(std::move(high[i])).Release();
+    }
+    EXPECT_TRUE(low.isReady());
+    EXPECT_FALSE(high[8].isReady());
+    folly::coro::blockingWait(std::move(low)).Release();
+    folly::coro::blockingWait(std::move(high[8])).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, NewArrivalsCannotStealPendingClassTurns) {
+    budget_.SetCapacitySlots(1);
+    budget_.SetSchedulingWeights({1, 1, 1});
+
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    auto u1 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 1);
+    auto u2 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, {}, 2);
+    auto h1 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High, {}, 1);
+    auto h2 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High, {}, 20);
+    auto l1 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Low, {}, 1);
+    auto l2 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Low, {}, 2);
+    running.Release();
+    for (int i = 0; i < 100; ++i) {
+        // Zero-slot probes fit, but cannot bypass numbered pending work or steal a turn.
+        EXPECT_FALSE(budget_.TryAcquire({0, 0}, LoadAdmissionPriority::Urgent));
+        EXPECT_FALSE(budget_.TryAcquire({0, 0}, LoadAdmissionPriority::Low));
+    }
+    auto new_urgent = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    auto new_high = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High, {}, 10);
+    const std::array order{&u1, &h1, &l1, &u2, &new_high, &l2, &new_urgent, &h2};
+    for (size_t i = 0; i < order.size(); ++i) {
+        for (size_t j = i; j < order.size(); ++j) {
+            EXPECT_EQ(order[j]->isReady(), i == j);
+        }
+        folly::coro::blockingWait(std::move(*order[i])).Release();
+    }
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, ImmediateAdmissionWakesNextQuotaClass) {
+    budget_.SetCapacitySlots(1);
+    budget_.SetSchedulingWeights({1, 1, 1});
+
+    folly::CancellationSource cancel;
+    auto blocked = budget_.AcquireAsync({0, 2}, LoadAdmissionPriority::Urgent, cancel.getToken(), 2);
+    auto high = budget_.AcquireAsync({0, 0}, LoadAdmissionPriority::High);
+    EXPECT_FALSE(high.isReady());
+    // Older same-class work may bypass the newer resource-blocked head. Spending
+    // the last Urgent credit must wake High without waiting for this lease to release.
+    auto older = budget_.AcquireAsync({0, 0}, LoadAdmissionPriority::Urgent, {}, 1);
+    EXPECT_TRUE(older.isReady());
+    EXPECT_TRUE(high.isReady());
+    folly::coro::blockingWait(std::move(high)).Release();
+    folly::coro::blockingWait(std::move(older)).Release();
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(blocked)), folly::OperationCancelled);
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, OrdersSequencesAndCancelsSortedWaiter) {
+    budget_.SetCapacityBytes(1);
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High));
+    auto low = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::Low, {}, 1);
+    auto newer = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High, {}, 30);
+    folly::CancellationSource cancel;
+    auto cancelled = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High, cancel.getToken(), 20);
+    auto older = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High, {}, 10);
+    auto equal = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High, {}, 10);
+    auto unspecified = budget_.AcquireAsync({1, 1}, LoadAdmissionPriority::High);
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(cancelled)), folly::OperationCancelled);
+    running.Release();
+    EXPECT_TRUE(older.isReady());
+    EXPECT_FALSE(equal.isReady());
+    EXPECT_FALSE(newer.isReady());
+    EXPECT_FALSE(low.isReady());
+    folly::coro::blockingWait(std::move(older)).Release();
+    EXPECT_TRUE(equal.isReady());
+    EXPECT_FALSE(newer.isReady());
+    folly::coro::blockingWait(std::move(equal)).Release();
+    EXPECT_TRUE(newer.isReady());
+    EXPECT_FALSE(unspecified.isReady());
+    folly::coro::blockingWait(std::move(newer)).Release();
+    EXPECT_TRUE(unspecified.isReady());
+    EXPECT_FALSE(low.isReady());
+    folly::coro::blockingWait(std::move(unspecified)).Release();
+    EXPECT_TRUE(low.isReady());
+    folly::coro::blockingWait(std::move(low)).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, OlderSequenceCanUseAvailableCapacity) {
+    budget_.SetCapacitySlots(1);
+    folly::CancellationSource cancel;
+    auto newer = budget_.AcquireAsync({0, 2}, LoadAdmissionPriority::High, cancel.getToken(), 20);
+    // A newer, oversized waiter must not block an older load that can run now.
+    auto older = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High, {}, 10);
+    EXPECT_TRUE(older.isReady());
+    EXPECT_FALSE(newer.isReady());
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(newer)), folly::OperationCancelled);
+    folly::coro::blockingWait(std::move(older)).Release();
 }
 
 TEST_F(LoadAdmissionControllerAsyncTest, GrantsHighPriorityBeforeLowPriority) {
