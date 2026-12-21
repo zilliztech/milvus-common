@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace milvus {
 
 // High and Low match the wire values. Urgent is local to the load schedulers.
-enum class LoadSchedulingPriority {
+enum class LoadSchedulingPriority : int32_t {
     High = 0,
     Low = 1,
     Urgent = 2,

@@ -702,7 +702,7 @@ Translators that charge their work to the shared [`LoadAdmissionController`](../
 
 Use `AcquireAsync(request, ctx)` when the operation context supplies the scheduling inputs. The controller reads the context during the call and forwards its priority, cancellation token and sequence ID to the explicit overload. It does not retain the context pointer. A null context uses High priority, an empty token and sequence ID `0` (unsequenced).
 
-`OpContext::runtime_load_priority` holds an optional [`milvus::LoadSchedulingPriority`](../../include/common/LoadSchedulingPriority.h). High (0) and Low (1) match the wire values. Urgent (2) is a runtime-only Search override. The controller maps these values to queues in Urgent, High, Low order, which is also the order of the scheduling weights and queue metrics.
+`OpContext::runtime_load_priority` holds an optional [`milvus::LoadSchedulingPriority`](../../include/common/LoadSchedulingPriority.h). The enum has an `int32_t` underlying type. High (0) and Low (1) match the wire values. Urgent (2) is a runtime-only Search override. Callers must map external values to a valid priority before passing them to the controller. It uses the enum value directly as an unchecked index into its queue and weight arrays. Compile-time assertions enforce the three indices. Queue metrics retain their priority labels.
 
 `LoadAdmissionController::ResolvePriority(ctx, fallback)` returns the runtime priority when present. A null context or an unset priority uses the fallback. The default is High, which is what `AcquireAsync(request, ctx)` uses.
 
@@ -718,7 +718,7 @@ If the head of the selected queue cannot fit, the queue keeps its turn without s
 
 For example, with weights `1:1:1` and 5 bytes free, a High request for 8 bytes (sequence 20) blocks a Low request for 1 byte. If a High request for 1 byte (sequence 10) arrives, it takes the High turn. The controller can then admit the Low request while sequence 20 is still waiting.
 
-The host can update the weights with `SetSchedulingWeights` and must call `NotifyCapacityUpdated` after releasing its configuration locks. The latter can resume admitted waiters inline. These weights change admission order only. The slot and transient byte limits still apply to every priority.
+The host passes weights to `SetSchedulingWeights` in Urgent, High, Low order. The controller stores them in enum order and starts the next round at Urgent. The host must call `NotifyCapacityUpdated` after releasing its configuration locks because the call can resume admitted waiters inline. These weights change admission order only. The slot and transient byte limits still apply to every priority.
 
 ### 11.1 Transient-Memory Budget
 
