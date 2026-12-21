@@ -613,6 +613,41 @@ TEST_F(LoadAdmissionControllerAsyncTest, CancelDoesNotSpendUrgentQuota) {
     folly::coro::blockingWait(std::move(high)).Release();
 }
 
+TEST_F(LoadAdmissionControllerAsyncTest, CancellingLastWaiterRestoresFullUrgentQuota) {
+    budget_.SetCapacitySlots(1);
+    budget_.SetSchedulingWeights({2, 1, 1});
+    auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High));
+    auto first = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    folly::CancellationSource cancel;
+    auto last = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent, cancel.getToken());
+
+    // Spend one Urgent turn, then empty the queue without freeing the slot.
+    running.Release();
+    ASSERT_TRUE(first.isReady());
+    auto lease = folly::coro::blockingWait(std::move(first));
+    ASSERT_FALSE(last.isReady());
+    cancel.requestCancellation();
+    ASSERT_TRUE(last.isReady());
+    EXPECT_THROW(folly::coro::blockingWait(std::move(last)), folly::OperationCancelled);
+
+    // Queue the whole burst before releasing the slot so no idle admission can reset the round.
+    auto high = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::High);
+    auto u1 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    auto u2 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    auto u3 = budget_.AcquireAsync({0, 1}, LoadAdmissionPriority::Urgent);
+    lease.Release();
+    ASSERT_TRUE(u1.isReady());
+    folly::coro::blockingWait(std::move(u1)).Release();
+    ASSERT_TRUE(u2.isReady());
+    EXPECT_FALSE(high.isReady());
+    folly::coro::blockingWait(std::move(u2)).Release();
+    ASSERT_TRUE(high.isReady());
+    EXPECT_FALSE(u3.isReady());
+    folly::coro::blockingWait(std::move(high)).Release();
+    ASSERT_TRUE(u3.isReady());
+    folly::coro::blockingWait(std::move(u3)).Release();
+}
+
 TEST_F(LoadAdmissionControllerAsyncTest, SelectedHeadRetainsTurnUntilCapacityOrCancellation) {
     budget_.SetSchedulingWeights({1, 1, 1});
 

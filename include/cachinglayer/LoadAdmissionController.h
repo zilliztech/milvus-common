@@ -215,7 +215,8 @@ class LoadAdmissionController {
     size_t
     SelectPriorityLocked(size_t candidate = 3);
 
-    void
+    // Returns true when all queues are empty and the round was reset.
+    bool
     ResetRoundIfIdleLocked();
 
     // Transfers the single node prepared outside mu_ into its priority queue.

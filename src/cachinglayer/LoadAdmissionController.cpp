@@ -459,12 +459,14 @@ LoadAdmissionController::CanAcquireCapacityLocked(const LoadAdmissionRequest req
     return inflight_bytes_ <= capacity_bytes && bytes <= capacity_bytes - inflight_bytes_;
 }
 
-void
+bool
 LoadAdmissionController::ResetRoundIfIdleLocked() {
     if (pending_[0].empty() && pending_[1].empty() && pending_[2].empty()) {
         next_priority_ = 0;
         remaining_ = weights_[0];
+        return true;
     }
+    return false;
 }
 
 size_t
@@ -485,14 +487,15 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadAdmissionPriority p
     if (!CanAcquireCapacityLocked(request)) {
         return false;
     }
-    ResetRoundIfIdleLocked();
+    if (ResetRoundIfIdleLocked()) {
+        return true;
+    }
     const auto index = static_cast<size_t>(priority);
     auto& queue = pending_[index];
     if (SelectPriorityLocked(index) != index || (!queue.empty() && queue.begin()->first <= sequence_id)) {
         return false;
     }
     --remaining_;
-    ResetRoundIfIdleLocked();
     return true;
 }
 
@@ -523,6 +526,10 @@ LoadAdmissionController::MarkAdmittedLocked(PendingAdmission& pending) {
 LoadAdmissionController::PendingResolution
 LoadAdmissionController::TakeAdmittedLocked() {
     PendingResolution resolution;
+    // Cancellation may have removed the last waiter partway through a round.
+    if (ResetRoundIfIdleLocked()) {
+        return resolution;
+    }
 
     while (true) {
         const auto priority = SelectPriorityLocked();
