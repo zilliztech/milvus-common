@@ -18,10 +18,11 @@
 
 namespace milvus::cachinglayer {
 
+// The order matches the scheduling weights and pending queues.
 enum class LoadAdmissionPriority {
+    Urgent,
     High,
     Low,
-    Urgent,
 };
 
 }  // namespace milvus::cachinglayer

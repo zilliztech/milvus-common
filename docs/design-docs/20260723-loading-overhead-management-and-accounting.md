@@ -700,6 +700,10 @@ Runtime Budget acquisition and executor execution occur outside this transaction
 
 Translators that charge their work to the shared [`LoadAdmissionController`](../../include/cachinglayer/LoadAdmissionController.h) can reuse the corresponding memory and file Group handles from [`LoadOverheadController`](../../include/cachinglayer/LoadOverheadController.h). The host selects the source of those Group limits while loading is quiescent. Translators that run under an independent executor or budget can create their own Groups.
 
+Pass the operation sequence as the fourth argument to `AcquireAsync(request, priority, token, sequence_id)`. The token defaults to an empty cancellation token and the sequence ID defaults to `0` (unsequenced). Use named `LoadAdmissionPriority` values when translating from a wire priority. The enum indexes the queues in Urgent, High, Low order.
+
+Rebuild callers compiled against the former two-priority controller. The numeric priority values have changed and the single four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing two- and three-argument calls still compile using the defaults.
+
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
 If the head of the selected queue cannot fit, the queue keeps its turn without spending quota. Other priorities wait even if their requests would fit. A request with an earlier sequence in the same queue can still use available capacity and consume the turn.

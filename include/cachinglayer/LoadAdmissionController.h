@@ -90,16 +90,11 @@ class LoadAdmissionController {
     static void
     SetLoadTransientBudgetBytes(size_t bytes);
 
-    // Asynchronously waits for a cancellable RAII reservation.
+    // Asynchronously waits for a cancellable RAII reservation. A zero sequence
+    // ID places the request after numbered loads in the same priority class.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
     AcquireAsync(LoadAdmissionRequest request, LoadAdmissionPriority priority,
-                 const folly::CancellationToken& cancellation_token = {});
-
-    // Within a priority, smaller sequence IDs run first. Zero denotes an
-    // unsequenced request, after numbered loads. Equal keys preserve FIFO.
-    [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
-    AcquireAsync(LoadAdmissionRequest request, LoadAdmissionPriority priority,
-                 const folly::CancellationToken& cancellation_token, uint64_t sequence_id);
+                 const folly::CancellationToken& cancellation_token = {}, uint64_t sequence_id = 0);
 
     // Blocks until the requested reservation is admitted. The caller must not
     // hold inflight work whose completion is needed to release budget.

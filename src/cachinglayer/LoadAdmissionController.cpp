@@ -33,20 +33,6 @@ namespace milvus::cachinglayer {
 
 namespace {
 
-// Keep the existing public High and Low values while serving Urgent first.
-constexpr size_t
-PriorityIndex(LoadAdmissionPriority priority) {
-    switch (priority) {
-        case LoadAdmissionPriority::Urgent:
-            return 0;
-        case LoadAdmissionPriority::High:
-            return 1;
-        case LoadAdmissionPriority::Low:
-            return 2;
-    }
-    return 1;
-}
-
 bool
 UpdateLoadOverheadControllers(const size_t slots) {
     // All current Group bindings provide max_runtime_unit, so both policy
@@ -104,12 +90,6 @@ LoadAdmissionController::GetInstance() {
 void
 LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
     GetInstance().SetCapacityBytes(bytes);
-}
-
-folly::coro::Future<LoadAdmissionLease>
-LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const LoadAdmissionPriority priority,
-                                      const folly::CancellationToken& cancellation_token) {
-    return AcquireAsync(request, priority, cancellation_token, 0);
 }
 
 folly::coro::Future<LoadAdmissionLease>
@@ -506,7 +486,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadAdmissionPriority p
         return false;
     }
     ResetRoundIfIdleLocked();
-    const auto index = PriorityIndex(priority);
+    const auto index = static_cast<size_t>(priority);
     auto& queue = pending_[index];
     if (SelectPriorityLocked(index) != index || (!queue.empty() && queue.begin()->first <= sequence_id)) {
         return false;
@@ -518,7 +498,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadAdmissionPriority p
 
 void
 LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadAdmissionPriority priority) {
-    auto& queue = pending_[PriorityIndex(priority)];
+    auto& queue = pending_[static_cast<size_t>(priority)];
     const auto position = prepared.begin();
     const auto pending = position->second;
     pending->queued_at = Clock::now();
