@@ -73,9 +73,11 @@ class LoadAdmissionLease {
 // capacity disables that dimension's limit. Oversized byte requests may run
 // when no other bytes are reserved, but must still satisfy the slot limit.
 // Urgent/High/Low use weighted request-count rounds (default 32:8:1).
-// Each class uses sequence_id then FIFO; unspecified sequences follow numbered
-// loads. Empty classes forfeit quota. A selected head that cannot fit retains its
-// turn, preventing resource-heavy requests from starvation. Waiters reserve neither resource.
+// Within each class, numbered requests are admitted in sequence order with FIFO ties,
+// followed by unsequenced requests. Empty classes forfeit their remaining quota.
+// If the head cannot fit, its class keeps the turn. An earlier sequence in that
+// class can still use the turn, so individual requests may starve.
+// Waiters reserve neither resource.
 // A weighted request above the total slot capacity waits for a capacity increase
 // or cancellation; callers must size requests to permit progress.
 class LoadAdmissionController {

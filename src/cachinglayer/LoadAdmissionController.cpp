@@ -552,8 +552,8 @@ LoadAdmissionController::TakeAdmittedLocked() {
         }
         auto& queue = pending_[priority];
         auto& pending = *queue.begin()->second;
-        // Keep the selected head's turn until capacity is released, increased,
-        // or the waiter is cancelled. Do not spend quota on a failed admission.
+        // Keep the selected class's turn without spending quota. An earlier
+        // sequence in this class can still use the turn.
         if (!CanAcquireCapacityLocked(pending.request)) {
             break;
         }
