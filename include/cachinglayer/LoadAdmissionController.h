@@ -76,6 +76,7 @@ class LoadAdmissionLease {
 // Jointly admits transient bytes and slots held by submitted load work. Zero
 // capacity disables that dimension's limit. Oversized byte requests may run
 // when no other bytes are reserved, but must still satisfy the slot limit.
+// Any priority supplied directly or through OpContext must be High, Low or Urgent.
 // Urgent/High/Low use weighted request-count rounds (default 32:8:1).
 // Within each class, numbered requests are admitted in sequence order with FIFO ties,
 // followed by unsequenced requests. Empty classes forfeit their remaining quota.
@@ -271,11 +272,16 @@ class LoadAdmissionController {
     size_t capacity_bytes_{0};
     size_t capacity_slots_{0};
     bool slot_policy_update_pending_{false};
-    static constexpr std::array<size_t, 3> kDefaultWeights{32, 8, 1};
+    // Queues and weights follow LoadSchedulingPriority (High, Low, Urgent).
+    // The initial state uses High. Idle and weight resets start a round at Urgent.
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::High) == 0);
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::Low) == 1);
+    static_assert(static_cast<size_t>(LoadSchedulingPriority::Urgent) == 2);
+    static constexpr std::array<size_t, 3> kDefaultWeights{8, 1, 32};
     std::array<PendingQueue, 3> pending_;
     std::array<size_t, 3> weights_ = kDefaultWeights;
-    size_t next_priority_{0};
-    size_t remaining_{kDefaultWeights[0]};
+    LoadSchedulingPriority next_priority_{LoadSchedulingPriority::High};
+    size_t remaining_{weights_.front()};
 };
 
 }  // namespace milvus::cachinglayer

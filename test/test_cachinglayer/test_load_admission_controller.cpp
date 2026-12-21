@@ -275,8 +275,15 @@ TEST_F(LoadAdmissionControllerAsyncTest, MetricsTrackQueueAgeAndOutcomes) {
     folly::CancellationSource cancellation;
     auto urgent_cancelled = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Urgent, cancellation.getToken());
     auto high_cancelled = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::High, cancellation.getToken());
-    auto low_cancelled = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Low, cancellation.getToken());
     auto urgent_admitted = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Urgent);
+    // Distinct queue lengths make a swapped priority label observable.
+    const auto partial = ScrapeAdmissionMetrics();
+    EXPECT_EQ(FindAdmissionSample(partial, "pending_requests", {"priority=\"urgent\""}), 2);
+    EXPECT_EQ(FindAdmissionSample(partial, "pending_requests", {"priority=\"high\""}), 1);
+    EXPECT_EQ(FindAdmissionSample(partial, "pending_requests", {"priority=\"low\""}), 0);
+    EXPECT_EQ(FindAdmissionSample(partial, "oldest_wait_seconds", {"priority=\"low\""}), 0);
+
+    auto low_cancelled = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Low, cancellation.getToken());
     auto high_admitted = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::High);
     auto low_admitted = budget_.AcquireAsync({1, 1}, LoadSchedulingPriority::Low);
     const auto queued = ScrapeAdmissionMetrics();
@@ -702,6 +709,8 @@ TEST_F(LoadAdmissionControllerAsyncTest, UrgentSequenceAndFifoSurviveCancellatio
 
 TEST_F(LoadAdmissionControllerAsyncTest, EmptyUrgentClassKeepsHighLowShares) {
     budget_.SetCapacitySlots(1);
+    // A zero weight restores the default 8:1 split between High and Low.
+    budget_.SetSchedulingWeights({2, 0, 3});
     auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
     std::vector<AsyncAcquireReturn> high;
     for (int i = 0; i < 9; ++i) {

@@ -34,15 +34,6 @@ namespace milvus::cachinglayer {
 
 namespace {
 
-// Queue weights and metrics use Urgent, High, Low order.
-constexpr size_t
-QueueIndex(LoadSchedulingPriority priority) noexcept {
-    if (priority == LoadSchedulingPriority::Urgent) {
-        return 0;
-    }
-    return priority == LoadSchedulingPriority::High ? 1 : 2;
-}
-
 bool
 UpdateLoadOverheadControllers(const size_t slots) {
     // All current Group bindings provide max_runtime_unit, so both policy
@@ -404,10 +395,11 @@ LoadAdmissionController::ConfigureOverhead(bool use_admission_limits, size_t exe
 
 void
 LoadAdmissionController::SetSchedulingWeights(std::array<size_t, 3> weights) {
+    const auto [urgent, high, low] = weights;
     std::lock_guard lock(mu_);
-    weights_ = std::find(weights.begin(), weights.end(), 0) == weights.end() ? weights : kDefaultWeights;
-    next_priority_ = 0;
-    remaining_ = weights_[0];
+    weights_ = urgent != 0 && high != 0 && low != 0 ? std::array{high, low, urgent} : kDefaultWeights;
+    next_priority_ = LoadSchedulingPriority::Urgent;
+    remaining_ = weights_.back();
 }
 
 void
@@ -427,12 +419,12 @@ LoadAdmissionController::UpdateMetrics() const {
         size_t capacity_bytes;
         size_t reserved_slots;
         size_t capacity_slots;
-        size_t urgent_pending;
         size_t high_pending;
         size_t low_pending;
-        double urgent_oldest_wait;
+        size_t urgent_pending;
         double high_oldest_wait;
         double low_oldest_wait;
+        double urgent_oldest_wait;
     } snapshot;
     {
         std::lock_guard lock(mu_);
@@ -444,21 +436,21 @@ LoadAdmissionController::UpdateMetrics() const {
             }
             return std::chrono::duration<double>(now - oldest).count();
         };
-        snapshot = {inflight_bytes_,          capacity_bytes_,         inflight_slots_,    capacity_slots_,
-                    pending_[0].size(),       pending_[1].size(),      pending_[2].size(), oldest_wait(pending_[0]),
-                    oldest_wait(pending_[1]), oldest_wait(pending_[2])};
+        const auto& [high, low, urgent] = pending_;
+        snapshot = {inflight_bytes_, capacity_bytes_, inflight_slots_,   capacity_slots_,  high.size(),
+                    low.size(),      urgent.size(),   oldest_wait(high), oldest_wait(low), oldest_wait(urgent)};
     }
     using namespace monitor;
     internal_load_admission_reserved_bytes.Set(snapshot.reserved_bytes);
     internal_load_admission_capacity_bytes.Set(snapshot.capacity_bytes);
     internal_load_admission_reserved_slots.Set(snapshot.reserved_slots);
     internal_load_admission_capacity_slots.Set(snapshot.capacity_slots);
-    internal_load_admission_pending_requests_urgent.Set(snapshot.urgent_pending);
-    internal_load_admission_oldest_wait_seconds_urgent.Set(snapshot.urgent_oldest_wait);
     internal_load_admission_pending_requests_high.Set(snapshot.high_pending);
     internal_load_admission_pending_requests_low.Set(snapshot.low_pending);
+    internal_load_admission_pending_requests_urgent.Set(snapshot.urgent_pending);
     internal_load_admission_oldest_wait_seconds_high.Set(snapshot.high_oldest_wait);
     internal_load_admission_oldest_wait_seconds_low.Set(snapshot.low_oldest_wait);
+    internal_load_admission_oldest_wait_seconds_urgent.Set(snapshot.urgent_oldest_wait);
 }
 
 size_t
@@ -486,8 +478,8 @@ LoadAdmissionController::CanAcquireCapacityLocked(const LoadAdmissionRequest req
 bool
 LoadAdmissionController::ResetRoundIfIdleLocked() {
     if (pending_[0].empty() && pending_[1].empty() && pending_[2].empty()) {
-        next_priority_ = 0;
-        remaining_ = weights_[0];
+        next_priority_ = LoadSchedulingPriority::Urgent;
+        remaining_ = weights_.back();
         return true;
     }
     return false;
@@ -495,12 +487,14 @@ LoadAdmissionController::ResetRoundIfIdleLocked() {
 
 size_t
 LoadAdmissionController::SelectPriorityLocked(size_t candidate) {
+    auto index = static_cast<size_t>(next_priority_);
     for (size_t i = 0; i < pending_.size() + 1; ++i) {
-        if (remaining_ != 0 && (!pending_[next_priority_].empty() || next_priority_ == candidate)) {
-            return next_priority_;
+        if (remaining_ != 0 && (!pending_[index].empty() || index == candidate)) {
+            return index;
         }
-        next_priority_ = (next_priority_ + 1) % pending_.size();
-        remaining_ = weights_[next_priority_];
+        index = (index + 1) % pending_.size();
+        next_priority_ = static_cast<LoadSchedulingPriority>(index);
+        remaining_ = weights_[index];
     }
     return pending_.size();
 }
@@ -514,7 +508,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority 
     if (ResetRoundIfIdleLocked()) {
         return true;
     }
-    const auto index = QueueIndex(priority);
+    const auto index = static_cast<size_t>(priority);
     auto& queue = pending_[index];
     if (SelectPriorityLocked(index) != index || (!queue.empty() && queue.begin()->first <= sequence_id)) {
         return false;
@@ -525,7 +519,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority 
 
 void
 LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadSchedulingPriority priority) {
-    auto& queue = pending_[QueueIndex(priority)];
+    auto& queue = pending_[static_cast<size_t>(priority)];
     const auto position = prepared.begin();
     const auto pending = position->second;
     pending->queued_at = Clock::now();
