@@ -34,6 +34,15 @@ namespace milvus::cachinglayer {
 
 namespace {
 
+// Queue weights and metrics use Urgent, High, Low order.
+constexpr size_t
+QueueIndex(LoadSchedulingPriority priority) noexcept {
+    if (priority == LoadSchedulingPriority::Urgent) {
+        return 0;
+    }
+    return priority == LoadSchedulingPriority::High ? 1 : 2;
+}
+
 bool
 UpdateLoadOverheadControllers(const size_t slots) {
     // All current Group bindings provide max_runtime_unit, so both policy
@@ -95,17 +104,7 @@ LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
 
 LoadSchedulingPriority
 LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadSchedulingPriority fallback) noexcept {
-    if (ctx == nullptr || !ctx->runtime_load_priority) {
-        return fallback;
-    }
-    // OpContext uses the wire priorities plus a runtime-only Urgent override.
-    constexpr int32_t kHigh = 0;
-    constexpr int32_t kUrgent = 2;
-    const auto runtime_priority = *ctx->runtime_load_priority;
-    if (runtime_priority == kUrgent) {
-        return LoadSchedulingPriority::Urgent;
-    }
-    return runtime_priority == kHigh ? LoadSchedulingPriority::High : LoadSchedulingPriority::Low;
+    return ctx ? ctx->runtime_load_priority.value_or(fallback) : fallback;
 }
 
 folly::coro::Future<LoadAdmissionLease>
@@ -515,7 +514,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority 
     if (ResetRoundIfIdleLocked()) {
         return true;
     }
-    const auto index = static_cast<size_t>(priority);
+    const auto index = QueueIndex(priority);
     auto& queue = pending_[index];
     if (SelectPriorityLocked(index) != index || (!queue.empty() && queue.begin()->first <= sequence_id)) {
         return false;
@@ -526,7 +525,7 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority 
 
 void
 LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadSchedulingPriority priority) {
-    auto& queue = pending_[static_cast<size_t>(priority)];
+    auto& queue = pending_[QueueIndex(priority)];
     const auto position = prepared.begin();
     const auto pending = position->second;
     pending->queued_at = Clock::now();

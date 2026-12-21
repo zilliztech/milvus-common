@@ -18,11 +18,11 @@
 
 namespace milvus {
 
-// The order matches the scheduling weights and pending queues.
+// High and Low match the wire values. Urgent is local to the load schedulers.
 enum class LoadSchedulingPriority {
-    Urgent,
-    High,
-    Low,
+    High = 0,
+    Low = 1,
+    Urgent = 2,
 };
 
 }  // namespace milvus

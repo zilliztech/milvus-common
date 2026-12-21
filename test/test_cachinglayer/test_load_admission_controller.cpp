@@ -767,6 +767,12 @@ TEST_F(LoadAdmissionControllerAsyncTest, ImmediateAdmissionWakesNextQuotaClass) 
     EXPECT_THROW(folly::coro::blockingWait(std::move(blocked)), folly::OperationCancelled);
 }
 
+TEST(LoadSchedulingPriorityTest, RuntimeValuesMatchHighLowAndUrgent) {
+    EXPECT_EQ(static_cast<int>(LoadSchedulingPriority::High), 0);
+    EXPECT_EQ(static_cast<int>(LoadSchedulingPriority::Low), 1);
+    EXPECT_EQ(static_cast<int>(LoadSchedulingPriority::Urgent), 2);
+}
+
 TEST(LoadSchedulingPriorityTest, ResolvePriorityUsesFallbackOnlyWithoutRuntimePriority) {
     using Priority = LoadSchedulingPriority;
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(nullptr), Priority::High);
@@ -775,26 +781,24 @@ TEST(LoadSchedulingPriorityTest, ResolvePriorityUsesFallbackOnlyWithoutRuntimePr
     OpContext ctx;
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::High);
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::Low);
-    ctx.runtime_load_priority = 0;
+    ctx.runtime_load_priority = LoadSchedulingPriority::High;
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::High);
-    ctx.runtime_load_priority = 1;
+    ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::Low);
-    ctx.runtime_load_priority = 2;
+    ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
     EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx, Priority::Low), Priority::Urgent);
-    ctx.runtime_load_priority = 99;
-    EXPECT_EQ(LoadAdmissionController::ResolvePriority(&ctx), Priority::Low);
 }
 
 TEST_F(LoadAdmissionControllerAsyncTest, OpContextDispatchesPriorityAndSequence) {
     budget_.SetCapacitySlots(1);
     auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
     OpContext low_ctx({}, 1);
-    low_ctx.runtime_load_priority = 1;
+    low_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     OpContext high_ctx({}, 20);
-    high_ctx.runtime_load_priority = 0;
+    high_ctx.runtime_load_priority = LoadSchedulingPriority::High;
     const OpContext default_ctx({}, 10);
     OpContext urgent_ctx({}, 30);
-    urgent_ctx.runtime_load_priority = 2;
+    urgent_ctx.runtime_load_priority = LoadSchedulingPriority::Urgent;
 
     auto low = budget_.AcquireAsync({0, 1}, &low_ctx);
     auto unsequenced = budget_.AcquireAsync({0, 1}, nullptr);

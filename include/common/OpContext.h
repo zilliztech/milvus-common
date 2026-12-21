@@ -18,6 +18,7 @@
 #include <optional>
 #include <vector>
 
+#include "common/LoadSchedulingPriority.h"
 #include "common/Tracer.h"
 
 namespace milvus {
@@ -46,8 +47,7 @@ struct OpContext {
     folly::CancellationToken cancellation_token;
 
     // Runtime load priority that overrides the translator's cached priority.
-    // HIGH (0) and LOW (1) match milvus-proto. Urgent (2) is a runtime-only Search override.
-    std::optional<int32_t> runtime_load_priority;
+    std::optional<LoadSchedulingPriority> runtime_load_priority;
 
     // Coalesced-read hint: the field ids (FieldId::get() values) this operation
     // will read. Set once by the caller at operation entry. A per-field cache

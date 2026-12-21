@@ -65,7 +65,7 @@ TEST(OpContext, ChildrenReuseSequenceWithFreshState) {
     folly::CancellationSource parent_cancel;
     OpContext parent(parent_cancel.getToken());
     parent.build_id = 42;
-    parent.runtime_load_priority = 1;
+    parent.runtime_load_priority = milvus::LoadSchedulingPriority::Low;
     parent.coload_fields = {7};
     parent.storage_usage.scanned_total_bytes = 100;
     parent_cancel.requestCancellation();
