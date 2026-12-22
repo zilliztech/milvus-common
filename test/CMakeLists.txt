@@ -17,7 +17,7 @@ find_package(Threads REQUIRED)
 set(ALL_TEST_FILES
     init_gtest.cpp
     OpContextTest.cpp
-    test_cachinglayer/test_load_scheduling.cpp
+    test_cachinglayer/test_async_load_executor.cpp
     TracerTest.cpp
     StreamTest.cpp
     PtrHashTest.cpp

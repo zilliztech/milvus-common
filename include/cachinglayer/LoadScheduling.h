@@ -25,6 +25,10 @@
 #include "folly/Executor.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
 
+namespace milvus {
+struct OpContext;
+}  // namespace milvus
+
 namespace milvus::cachinglayer {
 
 // Startup-only selection for subsequently created pools; existing pools never change.
@@ -32,44 +36,45 @@ namespace milvus::cachinglayer {
 void
 SetLoadSequenceQueueEnabled(bool enabled);
 
-// An independent pool using the startup-selected queue. The caller owns its
+// A separate queue using the startup-selected implementation. The caller owns its
 // worker factory, sizing, metrics and lifetime.
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads, std::shared_ptr<folly::ThreadFactory> thread_factory,
                          uint8_t default_num_priorities = 2);
 
-// Requires an executor returned by MakeLoadPriorityExecutor and positive weights
-// in Urgent, High, Low order. Folly's default queues ignore weights.
+// Requires a MakeLoadPriorityExecutor pool and positive weights. Default queues ignore weights.
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor, std::array<size_t, 3> weights);
 
-// Updates existing default-pool weights and the defaults for newly created pools.
-// Weights are task counts in Urgent, High, Low order. A zero restores 32:8:1.
+// Sets CPU task-count and admission request-count weights in URGENT/HIGH/LOW
+// order without creating the pool. Both schedulers reset their quota rounds.
+// Non-positive values restore 32:8:1. The caller updates any separately owned pools.
+// Admission waiters may resume inline before this call returns.
 void
-SetLoadExecutorWeights(std::array<size_t, 3> weights);
+SetLoadSchedulingWeights(int urgent, int high, int low);
 
-// Reads the sequence on a bound executor. An unbound executor returns zero.
+// Reads the immutable sequence bound to a coroutine's current executor; 0 if absent.
 [[nodiscard]] uint64_t
 GetLoadSequence(const folly::Executor* executor) noexcept;
 
-// Preserves a bound Urgent priority; otherwise uses the supplied fallback.
+// Preserves a local Urgent binding, including on custom executors. Otherwise
+// uses the supplied fallback. Pass a priority directly to ResolveLoadExecutor
+// to explicitly demote a bound Urgent task.
 [[nodiscard]] LoadSchedulingPriority
 ResolveLoadSchedulingPriority(const folly::Executor* executor, LoadSchedulingPriority fallback) noexcept;
 
-// Binds priority and sequence to submissions and coroutine resumptions. An empty
-// executor uses the process-wide pool. Sequence zero preserves an existing
-// binding; otherwise unspecified loads follow numbered loads within a priority.
+// Binds priority and sequence_id to every submission/resumption. The default pool
+// uses configured URGENT:HIGH:LOW task quotas (default 32:8:1), skipping empty classes.
+// Within a class: sequence_id, then FIFO; 0 follows numbered loads.
+// Custom executors keep their own queue discipline but retain the bound sequence.
+// An already bound executor retains its sequence when sequence_id is omitted.
+// Quotas count task reservations, not CPU time; running tasks are not preempted.
+// An empty executor selects the default Async Load pool.
 [[nodiscard]] folly::Executor::KeepAlive<>
 ResolveLoadExecutor(folly::Executor::KeepAlive<> executor, LoadSchedulingPriority priority, uint64_t sequence_id = 0);
 
-// Sets a positive worker limit without eagerly creating the pool. Resizes the
-// existing pool in place; call from a configuration thread, since shrink can wait.
-void
-SetAsyncLoadThreadPoolSize(int threads);
-
-// Returns the configured worker limit, including before first use. The initial
-// limit is one worker until the host configures the pool.
-[[nodiscard]] int
-GetAsyncLoadThreadPoolSize();
+// Bind the operation's sequence and preserve its local Urgent override.
+[[nodiscard]] folly::Executor::KeepAlive<>
+ResolveLoadExecutor(folly::Executor::KeepAlive<> executor, const OpContext* ctx, LoadSchedulingPriority load_priority);
 
 }  // namespace milvus::cachinglayer

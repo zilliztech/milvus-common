@@ -21,7 +21,6 @@
 #include <atomic>
 #include <boost/lockfree/queue.hpp>
 #include <cassert>
-#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -31,19 +30,19 @@
 #include <utility>
 #include <vector>
 
+#include "cachinglayer/AsyncLoadExecutor.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/EasyAssert.h"
-#include "folly/executors/thread_factory/NamedThreadFactory.h"
-#include "folly/executors/thread_factory/PriorityThreadFactory.h"
+#include "common/OpContext.h"
+#include "folly/executors/CPUThreadPoolExecutor.h"
 #include "folly/io/async/Request.h"
 #include "folly/portability/Asm.h"
 #include "folly/synchronization/ThrottledLifoSem.h"
-#include "log/Log.h"
 
 namespace milvus::cachinglayer {
 namespace {
 
-constexpr std::array<size_t, 3> kDefaultLoadExecutorWeights{32, 8, 1};
-
+// Milvus can still have its own LoadSequenceData type in the same process.
 const folly::RequestToken kLoadSequenceToken("milvus.common.load_sequence");
 
 struct LoadTaskGroup;
@@ -240,7 +239,7 @@ class LoadTaskQueue final : public folly::BlockingQueue<folly::CPUThreadPoolExec
     };
 
  public:
-    explicit LoadTaskQueue(std::array<size_t, 3> weights) : weights_(weights), remaining_(weights[0]) {
+    explicit LoadTaskQueue(std::array<size_t, 3> weights = {32, 8, 1}) : weights_(weights), remaining_(weights[0]) {
     }
 
     void
@@ -498,7 +497,7 @@ struct SchedulingState {
     bool use_sequence_queue = true;
     std::mutex update_mutex;
     std::mutex snapshot_mutex;
-    std::array<size_t, 3> weights = kDefaultLoadExecutorWeights;
+    std::array<size_t, 3> weights{32, 8, 1};
 };
 
 SchedulingState&
@@ -519,50 +518,6 @@ ExecutorPriority(LoadSchedulingPriority priority) noexcept {
             return folly::Executor::LO_PRI;
     }
     return folly::Executor::MID_PRI;
-}
-
-// Linux nice is per-thread; other platforms may apply it process-wide.
-std::shared_ptr<folly::ThreadFactory>
-MakeAsyncLoadThreadFactory() {
-    auto factory = std::make_shared<folly::NamedThreadFactory>("MILVUS_ASYNC_LOAD_");
-#ifdef __linux__
-    return std::make_shared<folly::PriorityThreadFactory>(std::move(factory),
-                                                          /* nice */ 19);
-#else
-    return factory;
-#endif
-}
-
-// Keeps configuration lazy and serializes resizes separately from executor
-// acquisition, so a finishing worker can acquire a keep-alive during shrink.
-struct DefaultExecutorState {
-    std::mutex configure_mutex;
-    std::mutex executor_mutex;
-    int initial_threads = 1;
-    std::unique_ptr<folly::CPUThreadPoolExecutor> executor;
-};
-
-DefaultExecutorState&
-GetDefaultExecutorState() {
-    static DefaultExecutorState state;
-    return state;
-}
-
-[[nodiscard]] folly::Executor::KeepAlive<>
-GetDefaultAsyncLoadExecutor() {
-    // The pool is never replaced. Static initialization synchronizes its first
-    // publication without taking the configuration lock on every load window.
-    static auto& executor = []() -> folly::CPUThreadPoolExecutor& {
-        auto& state = GetDefaultExecutorState();
-        std::lock_guard lock(state.executor_mutex);
-        // Preserve Folly's size-only constructor policy for the minimum workers.
-        state.executor = MakeLoadPriorityExecutor(
-            {static_cast<size_t>(state.initial_threads),
-             FLAGS_dynamic_cputhreadpoolexecutor ? 0 : static_cast<size_t>(state.initial_threads)},
-            MakeAsyncLoadThreadFactory());
-        return *state.executor;
-    }();
-    return folly::getKeepAliveToken(&executor);
 }
 
 }  // namespace
@@ -598,21 +553,24 @@ SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor, std::arra
 }
 
 void
-SetLoadExecutorWeights(std::array<size_t, 3> weights) {
-    if (std::ranges::find(weights, 0) != weights.end()) {
-        weights = kDefaultLoadExecutorWeights;
-    }
+SetLoadSchedulingWeights(int urgent, int high, int low) {
+    const std::array<size_t, 3> weights =
+        urgent > 0 && high > 0 && low > 0
+            ? std::array<size_t, 3>{static_cast<size_t>(urgent), static_cast<size_t>(high), static_cast<size_t>(low)}
+            : std::array<size_t, 3>{32, 8, 1};
     auto& state = GetSchedulingState();
-    std::lock_guard weights_lock(state.update_mutex);
+    auto& admission = LoadAdmissionController::GetInstance();
     {
-        std::lock_guard lock(state.snapshot_mutex);
-        state.weights = weights;
+        std::lock_guard weights_lock(state.update_mutex);
+        {
+            std::lock_guard lock(state.snapshot_mutex);
+            state.weights = weights;
+        }
+        SetAsyncLoadExecutorWeights(weights);
+        admission.SetSchedulingWeights(weights);
     }
-    auto& pool = GetDefaultExecutorState();
-    std::lock_guard pool_lock(pool.executor_mutex);
-    if (pool.executor) {
-        SetLoadPriorityExecutorWeights(*pool.executor, weights);
-    }
+    // Promise completion may resume inline: hold no configuration lock here.
+    admission.NotifyCapacityUpdated();
 }
 
 folly::Executor::KeepAlive<>
@@ -638,56 +596,27 @@ ResolveLoadExecutor(folly::Executor::KeepAlive<> executor, const LoadSchedulingP
     return LoadExecutor::Create(std::move(executor), priority, sequence_id, load_priority);
 }
 
+folly::Executor::KeepAlive<>
+ResolveLoadExecutor(folly::Executor::KeepAlive<> executor, const OpContext* ctx, LoadSchedulingPriority load_priority) {
+    const auto priority = ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent
+                              ? LoadSchedulingPriority::Urgent
+                              : ResolveLoadSchedulingPriority(executor.get(), load_priority);
+    return ResolveLoadExecutor(std::move(executor), priority, ctx ? ctx->sequence_id : 0);
+}
+
 LoadSchedulingPriority
 ResolveLoadSchedulingPriority(const folly::Executor* executor, LoadSchedulingPriority fallback) noexcept {
     const auto* bound = dynamic_cast<const LoadExecutor*>(executor);
-    return bound && bound->Priority() == LoadSchedulingPriority::Urgent ? LoadSchedulingPriority::Urgent : fallback;
+    if (bound && bound->Priority() == LoadSchedulingPriority::Urgent) {
+        return LoadSchedulingPriority::Urgent;
+    }
+    return fallback;
 }
 
 uint64_t
 GetLoadSequence(const folly::Executor* executor) noexcept {
     const auto* load_executor = dynamic_cast<const LoadExecutor*>(executor);
     return load_executor ? load_executor->Sequence() : 0;
-}
-
-void
-SetAsyncLoadThreadPoolSize(const int threads) {
-    if (threads <= 0) {
-        ThrowInfo(ErrorCode::ConfigInvalid, "Async load thread pool size must be positive, got {}", threads);
-    }
-    auto& state = GetDefaultExecutorState();
-    std::lock_guard configure_lock(state.configure_mutex);
-    folly::CPUThreadPoolExecutor* executor;
-    {
-        std::lock_guard executor_lock(state.executor_mutex);
-        if (!state.executor) {
-            state.initial_threads = threads;
-            return;
-        }
-        executor = state.executor.get();
-    }
-    const auto previous = executor->numThreads();
-    if (previous == static_cast<size_t>(threads)) {
-        return;
-    }
-    try {
-        executor->setNumThreads(threads);
-    } catch (...) {
-        const auto resize_error = std::current_exception();
-        try {
-            executor->setNumThreads(previous);
-        } catch (const std::exception& rollback_error) {
-            LOG_ERROR("Failed to restore async load worker count to {}: {}", previous, rollback_error.what());
-        }
-        std::rethrow_exception(resize_error);
-    }
-}
-
-int
-GetAsyncLoadThreadPoolSize() {
-    auto& state = GetDefaultExecutorState();
-    std::lock_guard lock(state.executor_mutex);
-    return state.executor ? static_cast<int>(state.executor->numThreads()) : state.initial_threads;
 }
 
 }  // namespace milvus::cachinglayer

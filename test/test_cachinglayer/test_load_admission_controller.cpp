@@ -33,6 +33,7 @@
 
 #include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/LoadOverheadController.h"
+#include "cachinglayer/LoadScheduling.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/lrucache/DList.h"
 #include "common/OpContext.h"
@@ -571,11 +572,12 @@ TEST_F(LoadAdmissionControllerAsyncTest, WeightedRoundsIncludeUrgent) {
     budget_.SetCapacitySlots(1);
     auto running = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
 
+    const auto restore = folly::makeGuard([] { SetLoadSchedulingWeights(32, 8, 1); });
     constexpr std::array priorities{LoadSchedulingPriority::Urgent, LoadSchedulingPriority::High,
                                     LoadSchedulingPriority::Low};
     for (const auto weights :
          {std::array<size_t, 3>{32, 8, 1}, std::array<size_t, 3>{2, 3, 1}, std::array<size_t, 3>{1, 1, 1}}) {
-        budget_.SetSchedulingWeights(weights);
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
         std::array<std::vector<AsyncAcquireReturn>, 3> pending;
         for (size_t priority = 0; priority < 3; ++priority) {
             for (size_t i = 0; i < weights[priority] * 2; ++i) {
@@ -589,7 +591,7 @@ TEST_F(LoadAdmissionControllerAsyncTest, WeightedRoundsIncludeUrgent) {
                 for (size_t i = 0; i < weights[priority]; ++i) {
                     for (size_t other = 0; other < 3; ++other) {
                         if (next[other] < pending[other].size()) {
-                            EXPECT_EQ(pending[other][next[other]].isReady(), other == priority);
+                            ASSERT_EQ(pending[other][next[other]].isReady(), other == priority);
                         }
                     }
                     running = folly::coro::blockingWait(std::move(pending[priority][next[priority]++]));
