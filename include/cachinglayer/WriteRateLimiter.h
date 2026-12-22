@@ -22,11 +22,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <string>
 
-namespace milvus::cachinglayer {
-
-namespace io {
+namespace milvus::cachinglayer::io {
 
 // Disk write priorities are independent of load scheduling priorities.
 enum class Priority { HIGH = 0, MIDDLE = 1, LOW = 2, NR_PRIORITY = 3 };
@@ -74,15 +71,4 @@ class WriteRateLimiter {
     mutable std::mutex mutex_;
 };
 
-}  // namespace io
-
-// Synchronously writes to a borrowed descriptor at a byte offset. The caller keeps fd and data
-// valid until return. Use a positive alignment (1 for buffered I/O) and HIGH, MIDDLE or LOW.
-// After repeated empty grants or excessive waiting, the remaining bytes bypass the limit.
-// A write failure throws SegcoreError(FileWriteFailed) and may leave a partially written range.
-void
-PositionedWriteWithRateLimit(int fd, const std::string& filename, io::WriteRateLimiter& rate_limiter,
-                             io::Priority priority, size_t alignment_bytes, const void* data, size_t nbyte,
-                             size_t file_offset);
-
-}  // namespace milvus::cachinglayer
+}  // namespace milvus::cachinglayer::io

@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "cachinglayer/PositionedWrite.h"
 #include "cachinglayer/WriteRateLimiter.h"
 #include "common/EasyAssert.h"
 #include "folly/File.h"
@@ -82,12 +83,14 @@ TEST_F(WriteRateLimiterTest, RateLimitedWritePreservesOffsetAndContents) {
     for (size_t i = 0; i < data.size(); ++i) {
         data[i] = static_cast<char>(i % 251);
     }
+    // An existing range on either side of a fill must survive, even when the write needs multiple grants.
     ASSERT_EQ(::write(file.fd(), "abc", 3), 3);
+    ASSERT_EQ(::pwrite(file.fd(), "xyz", 3, 3 + data.size()), 3);
     PositionedWriteWithRateLimit(file.fd(), "temporary", limiter, Priority::MIDDLE, 1, data.data(), data.size(), 3);
     EXPECT_EQ(::lseek(file.fd(), 0, SEEK_CUR), 3);
-    std::string actual(data.size() + 3, '\0');
+    std::string actual(data.size() + 6, '\0');
     ASSERT_EQ(::pread(file.fd(), actual.data(), actual.size(), 0), static_cast<ssize_t>(actual.size()));
-    EXPECT_EQ(actual, "abc" + data);
+    EXPECT_EQ(actual, "abc" + data + "xyz");
 }
 
 TEST_F(WriteRateLimiterTest, AlignedWriteMakesProgressWhenCreditNeverReachesAlignment) {
