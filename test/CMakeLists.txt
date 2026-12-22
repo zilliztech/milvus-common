@@ -18,6 +18,7 @@ set(ALL_TEST_FILES
     init_gtest.cpp
     OpContextTest.cpp
     test_cachinglayer/test_async_load_executor.cpp
+    test_cachinglayer/test_local_file_io_pool.cpp
     TracerTest.cpp
     StreamTest.cpp
     PtrHashTest.cpp

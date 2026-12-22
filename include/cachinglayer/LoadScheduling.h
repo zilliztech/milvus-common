@@ -46,8 +46,8 @@ MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads, std::shared_ptr<foll
 void
 SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor, std::array<size_t, 3> weights);
 
-// Sets CPU task-count and admission request-count weights in URGENT/HIGH/LOW
-// order without creating the pool. Both schedulers reset their quota rounds.
+// Sets Urgent, High and Low weights for the default load pool, local file I/O
+// pool and admission. Each starts its own round. Disabled pools stay disabled.
 // Non-positive values restore 32:8:1. The caller updates any separately owned pools.
 // Admission waiters may resume inline before this call returns.
 void

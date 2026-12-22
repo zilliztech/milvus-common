@@ -25,6 +25,7 @@
 
 #include "cachinglayer/AsyncLoadExecutor.h"
 #include "cachinglayer/LoadScheduling.h"
+#include "cachinglayer/LocalFileIOPool.h"
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -482,6 +483,99 @@ TEST(AsyncLoadExecutorTest, RecreatedBindingsKeepEqualSequenceFifo) {
     }
 }
 
+TEST(AsyncLoadExecutorTest, LocalFileIOPoolOrdersByPriorityAndSequence) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    auto restore = folly::makeGuard([&] { pool.Configure(0); });
+    auto io_executor = pool.GetExecutor();
+    ASSERT_TRUE(io_executor);
+
+    std::promise<void> release, started;
+    auto gate = release.get_future().share();
+    auto blocker = folly::via(io_executor.get(), [&] {
+        started.set_value();
+        gate.wait();
+    });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    started.get_future().wait();
+
+    std::vector<int> order;
+    std::vector<folly::SemiFuture<folly::Unit>> work;
+    auto run_io = [](std::vector<int>* out, int id, LoadSchedulingPriority fallback) -> folly::coro::Task<void> {
+        co_await RunLocalFileIOAsync([out, id] { out->push_back(id); }, fallback);
+    };
+    auto submit = [&](LoadSchedulingPriority priority, uint64_t seq, LoadSchedulingPriority fallback, int id) {
+        auto source = ResolveLoadExecutor({}, priority, seq);
+        work.push_back(folly::coro::co_withExecutor(source.copy(), run_io(&order, id, fallback)).start());
+    };
+    submit(LoadSchedulingPriority::Low, 5, LoadSchedulingPriority::Low, 50);
+    submit(LoadSchedulingPriority::High, 0, LoadSchedulingPriority::High, 40);
+    submit(LoadSchedulingPriority::High, 20, LoadSchedulingPriority::High, 30);
+    submit(LoadSchedulingPriority::High, 10, LoadSchedulingPriority::High, 20);
+    submit(LoadSchedulingPriority::High, 10, LoadSchedulingPriority::High, 21);
+    // Bound Urgent must survive RunLocalFileIOAsync even with LOW fallback.
+    submit(LoadSchedulingPriority::Urgent, 99, LoadSchedulingPriority::Low, 10);
+
+    // Wait for all 6 submissions to be queued behind the blocker.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto* cpu_pool = dynamic_cast<folly::CPUThreadPoolExecutor*>(io_executor.get());
+    ASSERT_NE(cpu_pool, nullptr);
+    while (cpu_pool->getPendingTaskCount() < 6 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(cpu_pool->getPendingTaskCount(), 6);
+
+    release.set_value();
+    unblock.dismiss();
+    std::move(blocker).get();
+    for (auto& f : work) std::move(f).get();
+    EXPECT_EQ(order, (std::vector<int>{10, 20, 21, 30, 40, 50}));
+}
+
+TEST(AsyncLoadExecutorTest, LocalFileIOPoolUsesIndependentWeightedRoundsAndUpdates) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(1);
+    auto restore = folly::makeGuard([&] {
+        SetLoadSchedulingWeights(32, 8, 1);
+        pool.Configure(0);
+    });
+    auto io_executor = pool.GetExecutor();
+    ASSERT_TRUE(io_executor);
+
+    for (auto weights : {std::array<int, 3>{32, 8, 1}, std::array<int, 3>{2, 1, 1}}) {
+        std::promise<void> release, started;
+        auto gate = release.get_future().share();
+        auto blocker = folly::via(io_executor.get(), [&] {
+            started.set_value();
+            gate.wait();
+        });
+        auto unblock = folly::makeGuard([&] { release.set_value(); });
+        started.get_future().wait();
+
+        SetLoadSchedulingWeights(weights[0], weights[1], weights[2]);
+        std::vector<int> order;
+        std::vector<folly::Future<folly::Unit>> work;
+        for (int cls = 2; cls >= 0; --cls) {
+            auto priority = std::array{LoadSchedulingPriority::Urgent, LoadSchedulingPriority::High,
+                                       LoadSchedulingPriority::Low}[cls];
+            auto executor = ResolveLoadExecutor(io_executor.copy(), priority, 7);
+            for (int i = 0; i < weights[cls] * 2; ++i) {
+                work.push_back(folly::via(executor.get(), [&order, cls] { order.push_back(cls); }));
+            }
+        }
+        // Consuming ASYNC_LOAD must not consume LocalFileIOPool's quotas.
+        folly::via(ResolveLoadExecutor({}, LoadSchedulingPriority::Urgent, 7).get(), [] {}).get();
+        release.set_value();
+        unblock.dismiss();
+        std::move(blocker).get();
+        for (auto& f : work) std::move(f).get();
+        std::vector<int> expected;
+        for (int round = 0; round < 2; ++round)
+            for (int cls = 0; cls < 3; ++cls) expected.insert(expected.end(), weights[cls], cls);
+        EXPECT_EQ(order, expected);
+    }
+}
+
 TEST(AsyncLoadExecutorTest, ReusesMatchingRequestContextAndRebindsOnMismatch) {
     auto exec_same = ResolveLoadExecutor({}, LoadSchedulingPriority::High, 42);
     auto exec_diff_seq = ResolveLoadExecutor({}, LoadSchedulingPriority::High, 43);
@@ -528,6 +622,67 @@ TEST(AsyncLoadExecutorTest, ReusesMatchingRequestContextAndRebindsOnMismatch) {
     EXPECT_NE(diff_pool_ctx, initial_ctx);
 }
 
+TEST(AsyncLoadExecutorTest, LocalPoolCreationAndWeightUpdatesStayConsistent) {
+    auto& pool = LocalFileIOPool::GetInstance();
+    pool.Configure(0);
+    auto restore = folly::makeGuard([&] {
+        SetLoadSchedulingWeights(32, 8, 1);
+        pool.Configure(0);
+    });
+    SetLoadSchedulingWeights(2, 1, 1);
+    EXPECT_FALSE(pool.GetExecutor());
+
+    // Exercise both lazy creation and creation racing the shared configuration.
+    for (const bool concurrent : {false, true}) {
+        if (concurrent) {
+            auto creator = std::async(std::launch::async, [&] {
+                for (int i = 0; i < 32; ++i) {
+                    pool.Configure(0);
+                    pool.Configure(1);
+                }
+            });
+            auto updater = std::async(std::launch::async, [] {
+                for (int i = 0; i < 32; ++i) {
+                    SetLoadSchedulingWeights(1, 1, 1);
+                    SetLoadSchedulingWeights(2, 1, 1);
+                }
+            });
+            creator.get();
+            updater.get();
+        } else {
+            pool.Configure(1);
+        }
+        auto executor = pool.GetExecutor();
+        ASSERT_TRUE(executor);
+        std::promise<void> started, release;
+        auto gate = release.get_future().share();
+        auto blocker = folly::via(executor.get(), [&] {
+            started.set_value();
+            gate.wait();
+        });
+        auto unblock = folly::makeGuard([&] { release.set_value(); });
+        started.get_future().wait();
+        std::vector<int> order;
+        std::vector<folly::Future<folly::Unit>> work;
+        for (int cls = 2; cls >= 0; --cls) {
+            const auto priority = std::array{LoadSchedulingPriority::Urgent, LoadSchedulingPriority::High,
+                                             LoadSchedulingPriority::Low}[cls];
+            auto bound = ResolveLoadExecutor(executor.copy(), priority, 7);
+            for (int i = 0; i < (cls == 0 ? 4 : 2); ++i) {
+                work.push_back(folly::via(bound.get(), [&order, cls] { order.push_back(cls); }));
+            }
+        }
+        release.set_value();
+        unblock.dismiss();
+        std::move(blocker).get();
+        for (auto& future : work) {
+            std::move(future).get();
+        }
+        EXPECT_EQ(order, (std::vector<int>{0, 0, 1, 2, 0, 0, 1, 2}));
+    }
+}
+
+// Freeze the worker so order depends on the selected queue, not execution races.
 TEST(AsyncLoadExecutorTest, QueueImplementationIsFixedAtPoolCreation) {
     auto restore = folly::makeGuard([] { SetLoadSequenceQueueEnabled(true); });
     for (const bool enabled : {false, true}) {

@@ -32,6 +32,7 @@
 
 #include "cachinglayer/AsyncLoadExecutor.h"
 #include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LocalFileIOPool.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
@@ -567,6 +568,7 @@ SetLoadSchedulingWeights(int urgent, int high, int low) {
             state.weights = weights;
         }
         SetAsyncLoadExecutorWeights(weights);
+        LocalFileIOPool::GetInstance().SetSchedulingWeights(weights);
         admission.SetSchedulingWeights(weights);
     }
     // Promise completion may resume inline: hold no configuration lock here.
