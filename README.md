@@ -35,6 +35,7 @@ Useful Makefile variables:
 - `CONAN_CPPSTD`: C++ standard passed to Conan, default `20`.
 - `CONAN_EXTRA`: extra arguments passed to `conan install`.
 - `CONAN_PROFILE`: path to a custom Conan profile used for both host and build (e.g. one that pins a specific compiler and, via `[conf] tools.build:compiler_executables`, the compiler binaries), default empty.
+- `WITH_COMPILER`: optional compiler toolchain override for the whole build, e.g. `gcc-15` or `clang-19`, default empty (no-op).
 - `CMAKE_EXTRA`: extra arguments passed to `cmake -S . -B build`, for example `-DCMAKE_VERBOSE_MAKEFILE=ON`.
 - `NPROC`: parallel job count for Conan dependency builds and CMake builds.
 
@@ -63,7 +64,27 @@ project is also verified to build with:
 To build with a specific compiler, install it and make both Conan and the
 build tools use it.
 
-**Option 1: a custom Conan profile (recommended).** Generate it with
+**Option 1: `WITH_COMPILER` (one command).** Resolve the requested toolchain
+in a single line; both the Conan dependency graph and the C++ core then build
+with it:
+
+```
+make WITH_COMPILER=gcc-15
+make WITH_COMPILER=clang-19
+```
+
+`WITH_COMPILER` accepts `gcc-<major>` (Linux) and `clang-<major>` (Linux, or
+`llvm@<major>` via Homebrew on macOS). The compiler binaries must be installed
+and reachable under their versioned names (`gcc-N`/`g++-N`,
+`clang-N`/`clang++-N`; on macOS the keg-only `llvm@N` is resolved via `brew`).
+It is a no-op when unset.
+
+Note: `WITH_COMPILER=gcc` is not supported on macOS. On macOS, Conan detects
+`apple-clang` by default, so `WITH_COMPILER=clang-N` matches no prebuilt
+binaries and the whole dependency graph is compiled from source; the macOS
+`llvm@N` path has not been validated on a real macOS host.
+
+**Option 2: a custom Conan profile.** Generate it with
 `conan profile detect`, pointing `CC/CXX` at the target compiler so detection
 keys off it, then pin the exact compiler binaries via
 `tools.build:compiler_executables`:
@@ -74,7 +95,7 @@ printf '\n[conf]\ntools.build:compiler_executables={"c":"gcc-15","cpp":"g++-15"}
 make CONAN_PROFILE=gcc15
 ```
 
-**Option 2: environment + `CONAN_EXTRA`.** Point the build tools at the
+**Option 3: environment + `CONAN_EXTRA`.** Point the build tools at the
 compiler binaries and pass the matching Conan settings:
 
 ```
