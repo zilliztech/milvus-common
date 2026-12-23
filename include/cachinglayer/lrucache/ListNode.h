@@ -72,14 +72,19 @@ class ListNode {
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
+    // Atomically pin loaded data against eviction; a miss neither starts nor joins a load.
+    // The caller keeps this node alive until the returned pin is released.
+    std::optional<NodePin>
+    try_pin_loaded();
+
     const ResourceUsage&
     loaded_size() const;
 
     [[nodiscard]] bool
     is_loaded_or_cached() const;
 
-    // Manually evicts the cell if it is not pinned.
-    // Returns true if the cell ends up in a state other than LOADED.
+    // Manually evicts an evictable, loaded and unpinned cell.
+    // Returns true only when the payload is released.
     bool
     manual_evict();
 
@@ -109,6 +114,13 @@ class ListNode {
     enum class State { NOT_LOADED, LOADING, LOADED, CACHED };
 
  protected:
+    // Called with the node locked and unpinned. Failure retains the node and
+    // its resource charge; success is immediately followed by unload().
+    virtual bool
+    try_release() noexcept {
+        return true;
+    }
+
     // called by DList during eviction. must be called under the lock of mtx_.
     // Made virtual for mock testing.
     virtual void
@@ -210,6 +222,10 @@ class ListNode {
 
     void
     unpin();
+
+    // Requires mtx_ and LOADED/CACHED state; freezes the first pin against eviction.
+    NodePin
+    pin_loaded();
 
     // must be called under the lock of mtx_.
     void
