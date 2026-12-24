@@ -88,6 +88,26 @@ Asynchronous API contracts also matter:
 - `SetLoadSchedulingWeights(urgent, high, low)` updates the default load pool, the local file I/O pool and load admission. Each counts its own quota independently.
 - Call Warmup once before ordinary pinning. Background warmup sets `OpContext::runtime_load_priority` to `LoadSchedulingPriority::Low` for priority-aware translators. It uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution with the caller's priority.
 
+### Local disk writes during loading
+
+The file owner lends an open descriptor, a byte offset and a buffer to [`PositionedWriteWithRateLimit`](../../include/cachinglayer/PositionedWrite.h). The helper handles partial writes and retries at the requested offset. It leaves the file position and descriptor ownership unchanged. A failure can leave a partially written range. The owner handles cleanup and publishes the range only after success.
+
+The host configures [`io::WriteRateLimiter::GetInstance()`](../../include/cachinglayer/WriteRateLimiter.h) in the shared library. `Acquire` grants bytes without waiting for a refill. The write helper waits on the calling thread and writes the remaining bytes after repeated empty grants or excessive waiting. All write priorities bypass limiting by default.
+
+### Proposed downstream integration
+
+Charge each load write once, where the backing file is known. Each file owner retains its existing lifetime rules.
+
+| Load path | Owner responsibilities | Shared write |
+| --- | --- | --- |
+| Sequential or positioned file writer | Open and close the file, buffer or align data, truncate the padded tail | Write each prepared buffer at its physical offset with the writer's alignment |
+| Parallel index load | Pre-size the destination or create a file per chunk, then map it after writes complete | Use the destination offset for each disjoint chunk, or zero for a separate file |
+| Vortex sparse file | Keep `VortexRangeFile::WriteAt` as the storage interface. The provider controls resizing, mapping, range eviction and Arrow error reporting. | Apply the limit to file-backed fills only. Anonymous memory files and eviction cleanup bypass the load budget. |
+
+For asynchronous loads, await the blocking phase with `RunLocalFileIOAsync`. Keep the descriptor, buffer and admission lease alive until the write drains, including on cancellation. For Vortex, the existing range lock excludes resize and eviction during writes. Waiting for credit under this lock also delays those operations. Check eviction latency under throttling before enabling this path.
+
+Resolve disk priority per write. Map Urgent and High loads to `io::Priority::HIGH` and Low to `LOW`. Keep explicit `MIDDLE` writes. The scheduling and disk enums have different numeric values. Vortex currently has no priority parameter on `WriteAt`. Carry request priority per fill and use the writer default of `MIDDLE` for context-free writes. A shared file can serve several priorities concurrently.
+
 ## 6. Prefer CacheSlot When Integrating with LRU
 
 Prefer `Translator + CacheSlot` for new cached data types over directly manipulating ListNode, resource counters, and the eviction list. CacheSlot already coordinates ordinary load coalescing, reservation before loading, publication, accessor lifetime protection, and failure cleanup. Reuse this path when the data maps naturally to a stable set of cells.
