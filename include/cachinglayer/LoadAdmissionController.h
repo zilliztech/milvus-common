@@ -27,7 +27,9 @@
 
 #include "common/LoadSchedulingPriority.h"
 #include "folly/CancellationToken.h"
+#include "folly/container/IntrusiveList.h"
 #include "folly/coro/Promise.h"
+#include "folly/io/async/Request.h"
 #include "folly/synchronization/Baton.h"
 
 namespace milvus {
@@ -87,6 +89,21 @@ class LoadAdmissionLease {
 // or cancellation; callers must size requests to permit progress.
 class LoadAdmissionController {
  public:
+    // One owner per cache miss batch. Never identify a batch by its operation
+    // sequence alone: concurrent translators can share the same sequence.
+    struct Batch;
+    using BatchPtr = std::shared_ptr<Batch>;
+
+    static BatchPtr
+    NewBatch();
+
+    [[nodiscard]] static folly::ShallowCopyRequestContextScopeGuard
+    BindBatch(const BatchPtr& batch);
+
+    // Call only after dropping the cell lock: completion can resume a reader inline.
+    void
+    Promote(const BatchPtr& batch, LoadSchedulingPriority priority);
+
     // Returns the process-wide controller shared by all load paths.
     [[nodiscard]] static LoadAdmissionController&
     GetInstance();
@@ -191,10 +208,13 @@ class LoadAdmissionController {
         // The terminal-state winner posts once, even if wait has not started.
         folly::Baton<> ready;
         // Queue membership and this iterator are protected by mu_.
+        BatchPtr batch;
+        folly::SafeIntrusiveListHook batch_hook;
         PendingQueue* queue{nullptr};
         PendingQueue::iterator queue_position{};
         // Initialized only on enqueue, then immutable until resolution.
         Clock::time_point queued_at{};
+        // Updated under mu_ when promoted, stable after dequeue.
         LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     };
 

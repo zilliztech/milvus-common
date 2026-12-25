@@ -712,6 +712,10 @@ Rebuild callers compiled against the former two-priority controller. The priorit
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
+During a CacheSlot translator call, both asynchronous admission overloads inherit a batch handle via Folly RequestContext. A higher-priority reader joining a loading cell raises the minimum priority for queued and subsequent requests of that batch. The controller moves only the affected pending entries, retaining their sequence IDs, original wait times and cancellation callbacks. They join the destination queue behind existing entries with equal sequence IDs. The current weighted round continues and capacity limits still apply.
+
+The scope ends before publishing results. Work dispatched without the Folly context cannot inherit the handle. Promotion does not reorder executor tasks, change synchronous reservations or preempt active leases.
+
 When admission or cancellation empties the last queue, the next round starts with the full Urgent quota. Requests admitted while all queues are empty leave that quota intact.
 
 If the head of the selected queue cannot fit, the queue keeps its turn without spending quota. Other priorities wait even if their requests would fit. A request with an earlier sequence in the same queue can still use available capacity and consume the turn.

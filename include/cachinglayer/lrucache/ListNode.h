@@ -20,6 +20,7 @@
 #include <memory>
 #include <variant>
 
+#include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/Utils.h"
 #include "common/EasyAssert.h"
 
@@ -72,6 +73,9 @@ class ListNode {
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
+    std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
+    pin(LoadAdmissionController::BatchPtr* owner, const OpContext* ctx);
+
     const ResourceUsage&
     loaded_size() const;
 
@@ -120,7 +124,7 @@ class ListNode {
     template <typename Fn>
     void
     mark_loaded(Fn&& cb, bool requesting_thread) {
-        std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
+        std::unique_ptr<LoadPromise> promise = nullptr;
         bool made_evictable = false;
         {
             std::unique_lock<std::shared_mutex> lock(mtx_);
@@ -230,7 +234,11 @@ class ListNode {
     ListNode* next_ = nullptr;
     std::atomic<int> pin_count_{0};
 
-    std::unique_ptr<folly::SharedPromise<folly::Unit>> load_promise_{nullptr};
+    // Put batch membership on the existing miss-only allocation, not every resident node.
+    struct LoadPromise : folly::SharedPromise<folly::Unit> {
+        LoadAdmissionController::BatchPtr owner;
+    };
+    std::unique_ptr<LoadPromise> load_promise_{nullptr};
     bool evictable_{false};
 };
 

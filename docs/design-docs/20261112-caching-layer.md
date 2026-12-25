@@ -28,7 +28,7 @@ Callers obtain a `CellAccessor` through `PinCells()`, `PinAllCells()`, or synchr
 
 1. Resolve caller IDs to cell IDs and pin the required nodes.
 2. For a resident node, increment its pin count and return a NodePin. Resources transitioning from evictable to pinned are removed from the evictable total.
-3. For an unloaded node, one request transitions it to `LOADING` and takes responsibility for loading. Other ordinary requests finding `LOADING` wait on its shared promise instead of starting another load of that node.
+3. For an unloaded node, one request transitions it to `LOADING` and takes responsibility for loading. Other ordinary requests finding `LOADING` wait on its shared promise instead of starting another load of that node. An explicit High or Urgent waiter can raise the admission priority of the batch that owns the shared promise. An unset waiter priority leaves the batch unchanged.
 4. `RunLoad()` estimates the batch. When self-reservation is enabled and the estimate is nonzero, it reserves resources before invoking the Translator's loader.
 5. Install successfully loaded cells, account for their actual resident usage through `CellByteSize()`, and complete the promises. Scope cleanup releases loading reservations; failure paths must also clean up reservations and notify waiters.
 6. The caller keeps its accessor throughout data use. Once the final pin is released, the cell can become an eviction candidate again.
@@ -76,6 +76,8 @@ Node locks protect node operations and loading state. DList's lock protects its 
 DList selects candidates in shared-list order, but recency follows an unpin/touch-window policy rather than moving nodes on every read. Do not infer strict per-access LRU ordering. Pinned nodes cannot be evicted. Batch eviction affects other Slots sharing the domain, so time under the shared lock matters as well as throughput.
 
 Completing a Folly promise/future can run continuations inline. Notifications and promise completion must not retain locks that those continuations can reacquire. Returning from the loader does not by itself establish that all cache locks have been released.
+
+Each load batch shares one promotion handle across its newly claimed nodes. A reader copies the handle under the node lock and releases the lock before promotion, since admission can resume a continuation inline. Cache hits allocate no handle. A promotion lasts for the batch lifetime, even if the reader cancels. All cells in that translator batch share the boost. Other batches with the same operation sequence remain independent.
 
 Asynchronous API contracts also matter:
 

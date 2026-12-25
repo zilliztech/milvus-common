@@ -105,8 +105,13 @@ ListNode::is_loaded_or_cached() const {
 
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin() {
+    return pin(nullptr, nullptr);
+}
+
+std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
+ListNode::pin(LoadAdmissionController::BatchPtr* owner, const OpContext* ctx) {
     // must be called with lock acquired, and state must not be NOT_LOADED.
-    auto read_op = [this]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
+    auto read_op = [this, ctx](auto& lock) -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
         // pin the cell now so that we can avoid taking the lock again in deferValue.
         auto old_pin_count = pin_count_.fetch_add(1);
         switch (state_) {
@@ -122,9 +127,15 @@ ListNode::pin() {
                 return std::make_pair(false, std::move(p));
             }
             case State::LOADING: {
-                auto p = NodePin(this);
-                return std::make_pair(false, load_promise_->getSemiFuture().deferValue(
-                                                 [p = std::move(p)](auto&&) mutable { return std::move(p); }));
+                auto future = load_promise_->getSemiFuture().deferValue(
+                    [p = NodePin(this)](auto&&) mutable { return std::move(p); });
+                const auto waiter = LoadAdmissionController::ResolvePriority(ctx, LoadSchedulingPriority::Low);
+                if (waiter != LoadSchedulingPriority::Low && load_promise_->owner) {
+                    auto batch = load_promise_->owner;
+                    lock.unlock();
+                    LoadAdmissionController::GetInstance().Promote(batch, waiter);
+                }
+                return std::make_pair(false, std::move(future));
             }
             default:
                 ThrowInfo(ErrorCode::UnexpectedError, "Programming error: read_op called on a {} cell",
@@ -135,17 +146,23 @@ ListNode::pin() {
     {
         std::shared_lock<std::shared_mutex> lock(mtx_);
         if (state_ != State::NOT_LOADED) {
-            return read_op();
+            return read_op(lock);
         }
     }
 
     std::unique_lock<std::shared_mutex> lock(mtx_);
     if (state_ != State::NOT_LOADED) {
-        return read_op();
+        return read_op(lock);
     }
 
     // need to load. state_ == State::NOT_LOADED
-    load_promise_ = std::make_unique<folly::SharedPromise<folly::Unit>>();
+    if (owner && !*owner) {
+        *owner = LoadAdmissionController::NewBatch();
+    }
+    load_promise_ = std::make_unique<LoadPromise>();
+    if (owner) {
+        load_promise_->owner = *owner;
+    }
     state_ = State::LOADING;
 
     // pin the cell now so that we can avoid taking the lock again in deferValue.
@@ -157,7 +174,7 @@ ListNode::pin() {
 
 void
 ListNode::set_error(folly::exception_wrapper error) {
-    std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
+    std::unique_ptr<LoadPromise> promise = nullptr;
     {
         std::unique_lock<std::shared_mutex> lock(mtx_);
         switch (state_) {

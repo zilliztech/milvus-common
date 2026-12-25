@@ -531,6 +531,8 @@ struct CacheLoadGate {
     folly::coro::Baton finish;
     std::atomic<int> calls{0};
     bool fail = false;
+    std::function<void()> before_load;
+    folly::coro::Baton* hold = nullptr;
 };
 
 class GatedTranslator : public MockTranslator {
@@ -564,6 +566,10 @@ class GatedTranslator : public MockTranslator {
             gate_->entered.set_value();
         }
         co_await gate_->finish;
+        if (gate_->before_load) {
+            gate_->before_load();
+            co_await *gate_->hold;
+        }
         if (ctx && ctx->cancellation_token.isCancellationRequested()) {
             ThrowInfo(milvus::ErrorCode::FollyCancel, "cancelled gated cache load");
         }
@@ -674,6 +680,51 @@ TEST_F(CoroutineCacheTest, SuspendedLoadAndSharedWaitLeaveWorkerAvailable) {
     EXPECT_NE(folly::coro::blockingWait(slot->PinAllCells(nullptr)), nullptr);
     EXPECT_EQ(gate->calls, 2);
     EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
+}
+
+TEST_F(CoroutineCacheTest, UrgentPinPromotesOnlyTheBatchItJoins) {
+    using P = milvus::LoadSchedulingPriority;
+    auto& budget = LoadAdmissionController::GetInstance();
+    const auto old_limit = budget.CapacitySlots();
+    budget.SetCapacitySlots(1);
+    auto restore = folly::makeGuard([&] { budget.SetCapacitySlots(old_limit); });
+    auto running = folly::coro::blockingWait(budget.AcquireAsync({0, 1}, P::High));
+    auto competitor = budget.AcquireAsync({0, 1}, P::High);
+    auto gate = std::make_shared<CacheLoadGate>();
+    auto slot = MakeSlot(gate);
+    milvus::OpContext low, urgent;
+    low.runtime_load_priority = P::Low;
+    urgent.runtime_load_priority = P::Urgent;
+    // Publish the admission from the translator after a real suspension.
+    std::promise<folly::coro::Future<LoadAdmissionLease>> submitted;
+    folly::coro::Baton finish;
+    gate->before_load = [&] { submitted.set_value(budget.AcquireAsync({0, 1}, &low)); };
+    gate->hold = &finish;
+    folly::CPUThreadPoolExecutor executor(1);
+    auto unblock = folly::makeGuard([&] {
+        gate->finish.post();
+        finish.post();
+    });
+    auto first =
+        folly::coro::co_withExecutor(folly::getKeepAliveToken(&executor), AwaitPin(slot->PinCells(&low, {0}))).start();
+    ASSERT_EQ(gate->started.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    gate->finish.post();
+    auto admission = submitted.get_future().get();
+    auto second =
+        folly::coro::co_withExecutor(folly::getKeepAliveToken(&executor), AwaitPin(slot->PinCells(&urgent, {0})))
+            .start();
+    ExpectExecutorProgress(executor);
+    EXPECT_FALSE(admission.isReady());
+    running.Release();
+    ASSERT_TRUE(admission.isReady());
+    EXPECT_FALSE(competitor.isReady());
+    folly::coro::blockingWait(std::move(admission)).Release();
+    folly::coro::blockingWait(std::move(competitor)).Release();
+    finish.post();
+    auto left = std::move(first).get();
+    auto right = std::move(second).get();
+    EXPECT_EQ(left->get_cell_of(0), right->get_cell_of(0));
+    EXPECT_EQ(gate->calls, 1);
 }
 
 TEST_F(CoroutineCacheTest, SharedFailureReleasesResourcesAndAllowsRetry) {

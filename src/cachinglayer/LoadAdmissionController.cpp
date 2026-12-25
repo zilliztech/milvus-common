@@ -19,6 +19,7 @@
 #include <glog/raw_logging.h>
 
 #include <algorithm>
+#include <atomic>
 #include <exception>
 #include <utility>
 
@@ -32,7 +33,48 @@
 
 namespace milvus::cachinglayer {
 
+struct LoadAdmissionController::Batch {
+    // Only promotion requests update this floor. A translator can still supply
+    // a higher priority for an individual admission.
+    std::atomic<LoadSchedulingPriority> floor{LoadSchedulingPriority::Low};
+    folly::SafeIntrusiveList<PendingAdmission, &PendingAdmission::batch_hook> waiting;  // guarded by mu_
+};
+
 namespace {
+
+using Priority = LoadSchedulingPriority;
+
+Priority
+Higher(Priority a, Priority b) {
+    // Wire enum values are not ordered by urgency.
+    if (a == Priority::Urgent || b == Priority::Urgent) {
+        return Priority::Urgent;
+    }
+    return a == Priority::High || b == Priority::High ? Priority::High : Priority::Low;
+}
+
+struct BatchData final : folly::RequestData {
+    explicit BatchData(LoadAdmissionController::BatchPtr value) : batch(std::move(value)) {
+    }
+    bool
+    hasCallback() override {
+        return false;
+    }
+    LoadAdmissionController::BatchPtr batch;
+};
+
+const folly::RequestToken&
+BatchKey() {
+    static const folly::RequestToken key("milvus.cache.admission.batch");
+    return key;
+}
+
+LoadAdmissionController::BatchPtr
+CurrentBatch() {
+    auto* ctx = folly::RequestContext::try_get();
+    auto* data = ctx ? static_cast<BatchData*>(ctx->getContextData(BatchKey())) : nullptr;
+    return data ? data->batch : nullptr;
+}
 
 bool
 UpdateLoadOverheadControllers(const size_t slots) {
@@ -93,6 +135,54 @@ LoadAdmissionController::SetLoadTransientBudgetBytes(const size_t bytes) {
     GetInstance().SetCapacityBytes(bytes);
 }
 
+LoadAdmissionController::BatchPtr
+LoadAdmissionController::NewBatch() {
+    return std::make_shared<Batch>();
+}
+
+folly::ShallowCopyRequestContextScopeGuard
+LoadAdmissionController::BindBatch(const BatchPtr& batch) {
+    return folly::ShallowCopyRequestContextScopeGuard(BatchKey(), std::make_unique<BatchData>(batch));
+}
+
+void
+LoadAdmissionController::Promote(const BatchPtr& batch, Priority priority) {
+    if (!batch) {
+        return;
+    }
+    auto floor = batch->floor.load();
+    if (Higher(floor, priority) == floor) {
+        return;
+    }
+    PendingResolution resolution;
+    {
+        std::lock_guard lock(mu_);
+        auto previous = batch->floor.load();
+        if (Higher(previous, priority) == previous) {
+            return;
+        }
+        batch->floor.store(priority);
+        bool moved = false;
+        for (auto& pending : batch->waiting) {
+            if (Higher(pending.priority, priority) == pending.priority) {
+                continue;
+            }
+            auto& target = pending_[static_cast<size_t>(priority)];
+            // Node transfer preserves sequence, the original wait timestamp and
+            // cancellation ownership. No reservation or quota changes here.
+            auto node = pending.queue->extract(pending.queue_position);
+            pending.queue_position = target.insert(std::move(node));
+            pending.queue = &target;
+            pending.priority = priority;
+            moved = true;
+        }
+        if (moved) {
+            resolution = TakeAdmittedLocked();
+        }
+    }
+    ResolvePending(std::move(resolution));
+}
+
 LoadSchedulingPriority
 LoadAdmissionController::ResolvePriority(const OpContext* ctx, LoadSchedulingPriority fallback) noexcept {
     return ctx ? ctx->runtime_load_priority.value_or(fallback) : fallback;
@@ -113,6 +203,7 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
     if (sequence_id == 0) {
         sequence_id = std::numeric_limits<uint64_t>::max();
     }
+    auto batch = CurrentBatch();
     auto [promise, future] = folly::coro::makePromiseContract<LoadAdmissionLease>();
     PendingResolution resolution;
     bool admitted = false;
@@ -120,7 +211,8 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
     {
         std::lock_guard lock(mu_);
         cancelled = cancellation_token.isCancellationRequested();
-        if (!cancelled && CanAdmitImmediatelyLocked(priority, request, sequence_id)) {
+        auto effective = batch ? Higher(priority, batch->floor.load()) : priority;
+        if (!cancelled && CanAdmitImmediatelyLocked(effective, request, sequence_id)) {
             ReserveLocked(request);
             resolution = TakeAdmittedLocked();
             admitted = true;
@@ -160,12 +252,18 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
         if (pending->state != PendingAdmission::State::Cancelled) {
             // Capacity, queue order and cancellation may have changed while
             // the waiter and callback were being prepared outside the lock.
-            if (CanAdmitImmediatelyLocked(priority, request, sequence_id)) {
+            // A reader may have joined while the callback was being installed.
+            auto effective = batch ? Higher(priority, batch->floor.load()) : priority;
+            if (CanAdmitImmediatelyLocked(effective, request, sequence_id)) {
                 MarkAdmittedLocked(*pending);
                 resolution = TakeAdmittedLocked();
                 admitted = true;
             } else {
-                EnqueuePendingLocked(prepared, priority);
+                EnqueuePendingLocked(prepared, effective);
+                if (batch && effective != Priority::Urgent) {
+                    pending->batch = std::move(batch);
+                    pending->batch->waiting.push_back(*pending);
+                }
             }
         }
     }
@@ -563,6 +661,9 @@ LoadAdmissionController::TakeAdmittedLocked() {
             break;
         }
         --remaining_;
+        if (pending.batch) {
+            pending.batch->waiting.erase(pending.batch->waiting.iterator_to(pending));
+        }
         pending.queue = nullptr;
         MarkAdmittedLocked(pending);
         auto node = queue.extract(queue.begin());
@@ -625,6 +726,9 @@ LoadAdmissionController::CancelPending(std::shared_ptr<PendingAdmission> pending
             if (pending->queue != nullptr) {
                 cancelled_at = Clock::now();
                 removed.insert(pending->queue->extract(pending->queue_position));
+                if (pending->batch) {
+                    pending->batch->waiting.erase(pending->batch->waiting.iterator_to(*pending));
+                }
                 pending->queue = nullptr;
             }
             cancelled = true;

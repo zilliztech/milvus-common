@@ -193,7 +193,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 cid = cell_id_of(uid);
             }
         }
-        auto [need_load, result] = cells_[cid]->pin();
+        LoadAdmissionController::BatchPtr batch;
+        auto [need_load, result] = cells_[cid]->pin(&batch, ctx);
         auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         if (need_load) {
             monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_).Increment(cell_storage_bytes);
@@ -211,7 +212,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             auto pin_future = std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result));
             if (need_load) {
                 try {
-                    folly::coro::blockingWait(RunLoad(ctx, {cid}, loading_timeout_));
+                    folly::coro::blockingWait(RunLoad(ctx, {cid}, loading_timeout_, batch));
                 } catch (...) {
                     monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
                     cells_[cid]->set_error(folly::exception_wrapper(std::current_exception()));
@@ -418,8 +419,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             }
         }
 
+        LoadAdmissionController::BatchPtr batch;
         for (const auto& cid : cids) {
-            auto [need_load, result] = cells_[cid]->pin();
+            auto [need_load, result] = cells_[cid]->pin(&batch, ctx);
             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
                 ready_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
             } else {
@@ -438,7 +440,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         if (!need_load_cids.empty()) {
             // The claim owner also handles failures while allocating the load task.
             try {
-                co_await RunLoad(ctx, need_load_cids, timeout);
+                co_await RunLoad(ctx, need_load_cids, timeout, batch);
             } catch (...) {
                 auto error = folly::exception_wrapper(std::current_exception());
                 monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
@@ -518,7 +520,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
     // Retain the reservation until the translator completes; the caller publishes errors.
     folly::coro::Task<void>
-    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout) {
+    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout,
+            const LoadAdmissionController::BatchPtr& batch) {
         auto start = std::chrono::steady_clock::now();
 
         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
@@ -528,7 +531,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
             }
             start = std::chrono::steady_clock::now();
-            auto results = co_await translator_->get_cells_async(ctx, loading_cids);
+            std::vector<std::pair<cid_t, std::unique_ptr<CellT>>> results;
+            {
+                // Folly propagates this batch across suspensions. Restore the outer
+                // context before installing cells and resuming shared waiters.
+                auto scope = LoadAdmissionController::BindBatch(batch);
+                results = co_await translator_->get_cells_async(ctx, loading_cids);
+            }
             auto latency =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
             for (auto& result : results) {

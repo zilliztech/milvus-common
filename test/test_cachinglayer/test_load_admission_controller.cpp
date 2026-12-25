@@ -114,6 +114,71 @@ class LoadAdmissionControllerAsyncTest : public testing::Test {
     LoadAdmissionController& budget_ = LoadAdmissionController::GetInstance();
 };
 
+TEST_F(LoadAdmissionControllerAsyncTest, PromotionPreservesBudgetSequenceAndCancellation) {
+    using P = LoadSchedulingPriority;
+    budget_.SetCapacitySlots(1);
+    auto owner = folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, P::High));
+    auto batch = budget_.NewBatch();
+    auto submit = [&](uint64_t sequence, folly::CancellationToken token = {}) {
+        auto scope = budget_.BindBatch(batch);
+        return budget_.AcquireAsync({1, 1}, P::Low, token, sequence);
+    };
+    auto first = submit(10);
+    auto second = submit(10);
+    folly::CancellationSource source;
+    auto cancelled = submit(1, source.getToken());
+    budget_.Promote(batch, P::High);
+    source.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(cancelled)), folly::OperationCancelled);
+    budget_.Promote(batch, P::Urgent);
+    budget_.Promote(batch, P::High);
+    auto unrelated = budget_.AcquireAsync({1, 1}, P::Low, {}, 10);
+    auto competitor = budget_.AcquireAsync({1, 1}, P::High, {}, 1);
+    auto earlier = submit(2);
+    EXPECT_FALSE(first.isReady());
+    EXPECT_FALSE(earlier.isReady());
+    owner.Release();
+    ASSERT_TRUE(earlier.isReady());
+    folly::coro::blockingWait(std::move(earlier)).Release();
+    ASSERT_TRUE(first.isReady());
+    EXPECT_FALSE(second.isReady());
+    folly::coro::blockingWait(std::move(first)).Release();
+    ASSERT_TRUE(second.isReady());
+    folly::coro::blockingWait(std::move(second)).Release();
+    ASSERT_TRUE(competitor.isReady());
+    EXPECT_FALSE(unrelated.isReady());
+    folly::coro::blockingWait(std::move(competitor)).Release();
+    ASSERT_TRUE(unrelated.isReady());
+    folly::coro::blockingWait(std::move(unrelated)).Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, PromotionRacesCancellation) {
+    using P = LoadSchedulingPriority;
+    budget_.SetCapacitySlots(1);
+    auto owner = folly::coro::blockingWait(budget_.AcquireAsync({1, 1}, P::High));
+    for (int i = 0; i < 50; ++i) {
+        auto batch = budget_.NewBatch();
+        folly::CancellationSource source;
+        auto scope = budget_.BindBatch(batch);
+        auto pending = budget_.AcquireAsync({1, 1}, P::Low, source.getToken());
+        std::barrier start(2);
+        std::thread canceller([&] {
+            start.arrive_and_wait();
+            source.requestCancellation();
+        });
+        start.arrive_and_wait();
+        budget_.Promote(batch, P::High);
+        canceller.join();
+        budget_.Promote(batch, P::Urgent);
+        ASSERT_TRUE(pending.isReady());
+        EXPECT_THROW(folly::coro::blockingWait(std::move(pending)), folly::OperationCancelled);
+    }
+    owner.Release();
+    auto next = budget_.AcquireAsync({1, 1}, P::Low);
+    ASSERT_TRUE(next.isReady());
+    folly::coro::blockingWait(std::move(next)).Release();
+}
+
 TEST_F(LoadAdmissionControllerAsyncTest, SharedOverheadFollowsAdmissionLimits) {
     using namespace cachinglayer;
     const auto memory = LoadMemoryOverheadController::GetInstance().GetOrCreate();
