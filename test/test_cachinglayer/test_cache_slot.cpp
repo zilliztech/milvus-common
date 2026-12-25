@@ -44,6 +44,8 @@ struct TestCell {
 
 class MockTranslator : public Translator<TestCell> {
  public:
+    std::function<void()> on_load;
+
     MockTranslator(std::vector<std::pair<cid_t, int64_t>> cell_sizes,
                    std::unordered_map<cl_uid_t, cid_t> uid_to_cid_map, const std::string& key, StorageType storage_type,
                    bool for_concurrent_test = false)
@@ -137,6 +139,9 @@ class MockTranslator : public Translator<TestCell> {
 
     std::vector<std::pair<cid_t, std::unique_ptr<TestCell>>>
     get_cells(milvus::OpContext* ctx, const std::vector<cid_t>& cids) override {
+        if (on_load) {
+            on_load();
+        }
         if (!for_concurrent_test_) {
             get_cells_call_count_++;
             requested_cids_.push_back(cids);
@@ -268,6 +273,33 @@ class CacheSlotTest : public ::testing::Test {
         dlist_.reset();
     }
 };
+
+TEST(ScopedLoadPriorityTest, RestoresOuterPriorityAfterException) {
+    using milvus::ScopedLoadPriority;
+    ScopedLoadPriority outer(ScopedLoadPriority::Low);
+    EXPECT_THROW(
+        {
+            ScopedLoadPriority inner(std::nullopt);
+            EXPECT_FALSE(ScopedLoadPriority::Current().has_value());
+            throw std::runtime_error("load failed");
+        },
+        std::runtime_error);
+    EXPECT_EQ(ScopedLoadPriority::Current(), ScopedLoadPriority::Low);
+}
+
+TEST_F(CacheSlotTest, LoadPriorityIsScopedToEachLoad) {
+    milvus::OpContext ctx;
+    std::vector<std::optional<int32_t>> priorities;
+    translator_->on_load = [&] { priorities.push_back(milvus::ScopedLoadPriority::Current()); };
+    ctx.runtime_load_priority = milvus::ScopedLoadPriority::Low;
+    cache_slot_->PinOneCellDirect(&ctx, 30);
+    ctx.runtime_load_priority = milvus::ScopedLoadPriority::High;
+    SemiInlineGet(cache_slot_->PinCells(&ctx, {20}));
+    cache_slot_->PinOneCellDirect(nullptr, 40);
+    EXPECT_EQ(priorities, (std::vector<std::optional<int32_t>>{milvus::ScopedLoadPriority::Low,
+                                                               milvus::ScopedLoadPriority::High, std::nullopt}));
+    EXPECT_FALSE(milvus::ScopedLoadPriority::Current().has_value());
+}
 
 TEST_F(CacheSlotTest, Initialization) {
     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
@@ -1135,6 +1167,7 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
             shared_call_counter_->fetch_add(1);
         }
         last_ctx_ = ctx;
+        low_priority_ = milvus::ScopedLoadPriority::Current() == milvus::ScopedLoadPriority::Low;
 
         // Signal that loading has started
         if (load_started_promise_) {
@@ -1183,6 +1216,11 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
         return last_ctx_;
     }
 
+    bool
+    WasLowPriority() const {
+        return low_priority_;
+    }
+
     // Set a promise that will be signaled when loading starts
     void
     SetLoadStartedPromise(std::promise<void>* promise) {
@@ -1211,6 +1249,7 @@ class MockTranslatorWithWarmup : public Translator<TestCell> {
     std::unordered_map<cid_t, int> cid_load_delay_ms_;
     std::atomic<int> get_cells_call_count_ = 0;
     milvus::OpContext* last_ctx_ = nullptr;
+    bool low_priority_ = false;
     std::promise<void>* load_started_promise_ = nullptr;
     std::promise<void>* load_completed_promise_ = nullptr;
     std::shared_ptr<std::atomic<int>> shared_call_counter_;
@@ -1500,8 +1539,10 @@ TEST(AsyncWarmupTest, AsyncWarmupDoesNotCaptureCtx) {
 
     // Create a context (should NOT be passed to async warmup)
     auto op_ctx = std::make_unique<milvus::OpContext>();
+    op_ctx->runtime_load_priority = milvus::ScopedLoadPriority::Low;
 
     cache_slot->Warmup(op_ctx.get(), prefetch_pool);
+    op_ctx.reset();
 
     // Wait for async warmup to complete using synchronization
     ASSERT_EQ(load_completed_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -1509,6 +1550,7 @@ TEST(AsyncWarmupTest, AsyncWarmupDoesNotCaptureCtx) {
     // Verify get_cells was called with nullptr ctx (not the original ctx)
     EXPECT_EQ(translator_ptr->GetCellsCallCount(), 1);
     EXPECT_EQ(translator_ptr->GetLastCtx(), nullptr);
+    EXPECT_TRUE(translator_ptr->WasLowPriority());
 
     prefetch_pool->join();
 }

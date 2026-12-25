@@ -35,6 +35,7 @@
 #include "cachinglayer/lrucache/DList.h"
 #include "cachinglayer/lrucache/ListNode.h"
 #include "common/OpContext.h"
+#include "common/ScopedLoadPriority.h"
 #include "log/Log.h"
 
 namespace milvus::cachinglayer {
@@ -45,6 +46,8 @@ class CellAccessor;
 // - The action of pinning cells is not started until the returned SemiFuture is scheduled on an executor.
 // - Once the future is scheduled, CacheSlot must live until the future is ready.
 // - The returned CellAccessor stores a shared_ptr of CacheSlot, thus will keep CacheSlot alive.
+// TODO: A HIGH Search joining an in-flight LOW cell load waits at the original load priority.
+// Revisit priority inheritance if this wait affects Search latency.
 template <typename CellT>
 class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  public:
@@ -97,15 +100,16 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
                 if (prefetch_pool) {
                     std::weak_ptr<CacheSlot<CellT>> weak_self = this->shared_from_this();
-                    prefetch_pool->add([weak_self, cids = std::move(cids)]() {
+                    const auto load_priority = ctx ? ctx->runtime_load_priority : std::nullopt;
+                    prefetch_pool->add([weak_self, cids = std::move(cids), load_priority]() {
                         try {
                             auto self = weak_self.lock();
                             if (!self) {
                                 // CacheSlot was destroyed, skip warmup
                                 return;
                             }
-                            // Note: ctx is not captured - async warmup doesn't track storage usage
-                            self->PinCellsDirect(nullptr, cids, self->warmup_loading_timeout_);
+                            // Never retain the request context across asynchronous warmup.
+                            self->PinCellsDirect(nullptr, cids, self->warmup_loading_timeout_, load_priority);
                             // If the slot is not evictable, we don't need to pin the cells anymore after warmup.
                             self->skip_pin_.store(!self->evictable_, std::memory_order_release);
                         } catch (const std::exception& e) {
@@ -223,6 +227,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         } else {
             auto pin_future = std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result));
             if (need_load) {
+                ScopedLoadPriority scope(ctx ? ctx->runtime_load_priority : std::nullopt);
                 RunLoad(ctx, {cid}, loading_timeout_);
             }
             std::vector<internal::ListNode::NodePin> pins;
@@ -237,7 +242,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
     std::shared_ptr<CellAccessor<CellT>>
     PinCellsDirect(OpContext* ctx, const std::vector<uid_t>& uids,
-                   std::optional<std::chrono::milliseconds> timeout_override = std::nullopt) {
+                   std::optional<std::chrono::milliseconds> timeout_override = std::nullopt,
+                   std::optional<int32_t> load_priority = std::nullopt) {
         if (skip_pin_.load(std::memory_order_acquire)) {
             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
                                                          std::vector<internal::ListNode::NodePin>());
@@ -268,7 +274,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         std::vector<cid_t> involved_cids_vec;
         involved_cids_vec.reserve(involved_cids.size());
         std::copy(involved_cids.begin(), involved_cids.end(), std::back_inserter(involved_cids_vec));
-        return PinInternal(ctx, involved_cids_vec, timeout_override.value_or(loading_timeout_));
+        return PinInternal(ctx, involved_cids_vec, timeout_override.value_or(loading_timeout_), load_priority);
     }
 
     // Manually evicts the cell if it is LOADED and not pinned.
@@ -322,7 +328,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     }
 
     std::shared_ptr<CellAccessor<CellT>>
-    PinInternal(OpContext* ctx, const std::vector<cid_t>& cids, std::chrono::milliseconds timeout) {
+    PinInternal(OpContext* ctx, const std::vector<cid_t>& cids, std::chrono::milliseconds timeout,
+                std::optional<int32_t> load_priority = std::nullopt) {
         std::vector<folly::SemiFuture<internal::ListNode::NodePin>> futures;
         std::vector<internal::ListNode::NodePin> ready_pins;
         std::unordered_set<cid_t> need_load_cids;
@@ -354,6 +361,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
 
         if (!need_load_cids.empty()) {
+            ScopedLoadPriority scope(ctx ? ctx->runtime_load_priority : load_priority);
             RunLoad(ctx, std::move(need_load_cids), timeout);
         }
 
