@@ -43,6 +43,8 @@ struct LoadAdmissionRequest {
     size_t slots{0};
 };
 
+enum class LoadPacingMode { Disabled = 0, Observe = 1, Enforce = 2 };
+
 class LoadAdmissionController;
 
 // Owns both resource reservations and returns them to the controller on
@@ -149,6 +151,14 @@ class LoadAdmissionController {
     void
     SetCapacitySlots(size_t slots);
 
+    /// Start, switch or synchronously stop the pressure sampler. Disabled by default.
+    /// Observe only reports targets. Enforce applies them to new work without changing
+    /// CapacityBytes(), CapacitySlots() or the shared overhead policies.
+    /// Call from a host configuration thread, never from a load continuation. Disable
+    /// before host teardown. Stopping can join the sampler and resume waiters inline.
+    void
+    SetPacingMode(LoadPacingMode mode);
+
     // Selects the source of the shared loading-overhead limits. Call only
     // while loading is quiescent. When use_admission_limits is false, the caller
     // supplies the synchronous executor's worker count. A rejected update keeps
@@ -172,6 +182,8 @@ class LoadAdmissionController {
     UpdateMetrics() const;
 
  private:
+    class Pacer;
+
     using Clock = std::chrono::steady_clock;
     struct PendingAdmission;
     using PendingQueue = std::multimap<uint64_t, std::shared_ptr<PendingAdmission>>;
@@ -215,11 +227,21 @@ class LoadAdmissionController {
     RefreshSlotPolicy() noexcept;
 
     // Methods suffixed with Locked require mu_ to be held by the caller.
-    [[nodiscard]] size_t
-    CapacityBytesLocked() const;
+    struct PacingDemand {
+        bool bytes = false;
+        bool slots = false;
+    };
+
+    // Includes requests that stayed queued without issuing another acquisition.
+    [[nodiscard]] PacingDemand
+    TakePacingDemandLocked();
+
+    // Records which targets block this request and returns whether either does.
+    bool
+    RecordPacingDemandLocked(LoadAdmissionRequest request);
 
     [[nodiscard]] bool
-    CanAcquireCapacityLocked(LoadAdmissionRequest request) const;
+    CheckCapacityLocked(LoadAdmissionRequest request);
 
     [[nodiscard]] bool
     CanAdmitImmediatelyLocked(LoadSchedulingPriority priority, LoadAdmissionRequest request,
@@ -271,6 +293,9 @@ class LoadAdmissionController {
     size_t inflight_slots_{0};
     size_t capacity_bytes_{0};
     size_t capacity_slots_{0};
+    LoadPacingMode pacing_mode_{LoadPacingMode::Disabled};
+    LoadAdmissionRequest target_{};
+    PacingDemand demand_{};
     bool slot_policy_update_pending_{false};
     // Queues and weights follow LoadSchedulingPriority (High, Low, Urgent).
     // The initial state uses High. Idle and weight resets start a round at Urgent.

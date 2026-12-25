@@ -282,7 +282,7 @@ LoadAdmissionController::Release(const LoadAdmissionRequest request) {
 size_t
 LoadAdmissionController::CapacityBytes() const {
     std::lock_guard lock(mu_);
-    return CapacityBytesLocked();
+    return capacity_bytes_;
 }
 
 void
@@ -298,7 +298,9 @@ LoadAdmissionController::SetCapacityBytes(const size_t bytes) {
         }
         {
             std::lock_guard lock(mu_);
-            capacity_bytes_ = bytes;
+            if (capacity_bytes_ != bytes) {
+                capacity_bytes_ = target_.transient_bytes = bytes;
+            }
             resolution = TakeAdmittedLocked();
         }
         if (use_admission_limits_for_overhead_ && !expanding) {
@@ -332,7 +334,9 @@ LoadAdmissionController::SetCapacitySlots(const size_t slots) {
         }
         {
             std::lock_guard lock(mu_);
-            capacity_slots_ = slots;
+            if (capacity_slots_ != slots) {
+                capacity_slots_ = target_.slots = slots;
+            }
             // For a reduction from unlimited admission, sample inflight only
             // after restricting new work under the same lock.
             if (!expanding) {
@@ -419,6 +423,8 @@ LoadAdmissionController::UpdateMetrics() const {
         size_t capacity_bytes;
         size_t reserved_slots;
         size_t capacity_slots;
+        LoadAdmissionRequest target;
+        LoadPacingMode mode;
         size_t high_pending;
         size_t low_pending;
         size_t urgent_pending;
@@ -437,42 +443,70 @@ LoadAdmissionController::UpdateMetrics() const {
             return std::chrono::duration<double>(now - oldest).count();
         };
         const auto& [high, low, urgent] = pending_;
-        snapshot = {inflight_bytes_, capacity_bytes_, inflight_slots_,   capacity_slots_,  high.size(),
-                    low.size(),      urgent.size(),   oldest_wait(high), oldest_wait(low), oldest_wait(urgent)};
+        snapshot = {inflight_bytes_, capacity_bytes_,   inflight_slots_,  capacity_slots_,
+                    target_,         pacing_mode_,      high.size(),      low.size(),
+                    urgent.size(),   oldest_wait(high), oldest_wait(low), oldest_wait(urgent)};
     }
-    using namespace monitor;
-    internal_load_admission_reserved_bytes.Set(snapshot.reserved_bytes);
-    internal_load_admission_capacity_bytes.Set(snapshot.capacity_bytes);
-    internal_load_admission_reserved_slots.Set(snapshot.reserved_slots);
-    internal_load_admission_capacity_slots.Set(snapshot.capacity_slots);
-    internal_load_admission_pending_requests_high.Set(snapshot.high_pending);
-    internal_load_admission_pending_requests_low.Set(snapshot.low_pending);
-    internal_load_admission_pending_requests_urgent.Set(snapshot.urgent_pending);
-    internal_load_admission_oldest_wait_seconds_high.Set(snapshot.high_oldest_wait);
-    internal_load_admission_oldest_wait_seconds_low.Set(snapshot.low_oldest_wait);
-    internal_load_admission_oldest_wait_seconds_urgent.Set(snapshot.urgent_oldest_wait);
+    monitor::internal_load_admission_reserved_bytes.Set(snapshot.reserved_bytes);
+    monitor::internal_load_admission_capacity_bytes.Set(snapshot.capacity_bytes);
+    monitor::internal_load_admission_reserved_slots.Set(snapshot.reserved_slots);
+    monitor::internal_load_admission_capacity_slots.Set(snapshot.capacity_slots);
+    monitor::internal_load_admission_target_slots.Set(snapshot.target.slots);
+    monitor::internal_load_admission_target_bytes.Set(snapshot.target.transient_bytes);
+    monitor::internal_load_admission_pacing_mode.Set(static_cast<int>(snapshot.mode));
+    monitor::internal_load_admission_pending_requests_high.Set(snapshot.high_pending);
+    monitor::internal_load_admission_pending_requests_low.Set(snapshot.low_pending);
+    monitor::internal_load_admission_pending_requests_urgent.Set(snapshot.urgent_pending);
+    monitor::internal_load_admission_oldest_wait_seconds_high.Set(snapshot.high_oldest_wait);
+    monitor::internal_load_admission_oldest_wait_seconds_low.Set(snapshot.low_oldest_wait);
+    monitor::internal_load_admission_oldest_wait_seconds_urgent.Set(snapshot.urgent_oldest_wait);
 }
 
-size_t
-LoadAdmissionController::CapacityBytesLocked() const {
-    return capacity_bytes_;
+namespace {
+// A single unit may exceed a target when alone in the corresponding dimension.
+bool
+Blocked(size_t limit, size_t used, size_t needed) {
+    return limit != 0 && used != 0 && (used > limit || needed > limit - used);
+}
+}  // namespace
+
+bool
+LoadAdmissionController::RecordPacingDemandLocked(LoadAdmissionRequest request) {
+    const bool bytes = Blocked(target_.transient_bytes, inflight_bytes_, request.transient_bytes);
+    const bool slots = Blocked(target_.slots, inflight_slots_, request.slots);
+    demand_.bytes |= bytes;
+    demand_.slots |= slots;
+    return bytes || slots;
+}
+
+LoadAdmissionController::PacingDemand
+LoadAdmissionController::TakePacingDemandLocked() {
+    // The priority cursor can still point at an empty queue until the next
+    // dispatch. Inspect only the three heads without spending scheduling quota.
+    for (const auto& queue : pending_) {
+        if (!queue.empty()) {
+            const auto request = queue.begin()->second->request;
+            if (capacity_slots_ == 0 || request.slots <= capacity_slots_) {
+                RecordPacingDemandLocked(request);
+            }
+        }
+    }
+    return std::exchange(demand_, {});
 }
 
 bool
-LoadAdmissionController::CanAcquireCapacityLocked(const LoadAdmissionRequest request) const {
-    if (capacity_slots_ != 0 &&
-        (inflight_slots_ > capacity_slots_ || request.slots > capacity_slots_ - inflight_slots_)) {
+LoadAdmissionController::CheckCapacityLocked(const LoadAdmissionRequest request) {
+    if (capacity_slots_ != 0 && request.slots > capacity_slots_) {
         return false;
     }
-    const auto bytes = request.transient_bytes;
-    const auto capacity_bytes = CapacityBytesLocked();
-    if (capacity_bytes == 0) {
-        return true;
+    if (pacing_mode_ != LoadPacingMode::Disabled) {
+        const bool blocked = RecordPacingDemandLocked(request);
+        if (pacing_mode_ == LoadPacingMode::Enforce) {
+            return !blocked;
+        }
     }
-    if (bytes > capacity_bytes) {
-        return inflight_bytes_ == 0;
-    }
-    return inflight_bytes_ <= capacity_bytes && bytes <= capacity_bytes - inflight_bytes_;
+    return !Blocked(capacity_slots_, inflight_slots_, request.slots) &&
+           !Blocked(capacity_bytes_, inflight_bytes_, request.transient_bytes);
 }
 
 bool
@@ -502,7 +536,7 @@ LoadAdmissionController::SelectPriorityLocked(size_t candidate) {
 bool
 LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority priority,
                                                    const LoadAdmissionRequest request, const uint64_t sequence_id) {
-    if (!CanAcquireCapacityLocked(request)) {
+    if (!CheckCapacityLocked(request)) {
         return false;
     }
     if (ResetRoundIfIdleLocked()) {
@@ -559,7 +593,7 @@ LoadAdmissionController::TakeAdmittedLocked() {
         auto& pending = *queue.begin()->second;
         // Keep the selected class's turn without spending quota. An earlier
         // sequence in this class can still use the turn.
-        if (!CanAcquireCapacityLocked(pending.request)) {
+        if (!CheckCapacityLocked(pending.request)) {
             break;
         }
         --remaining_;
@@ -599,16 +633,15 @@ LoadAdmissionController::ResolvePending(PendingResolution resolution) {
 
 void
 LoadAdmissionController::ObserveQueueWait(const PendingAdmission& pending, const Clock::time_point finished_at) {
-    using namespace monitor;
     const bool high = pending.priority == LoadSchedulingPriority::High;
     const bool admitted = pending.state == PendingAdmission::State::Admitted;
     auto& histogram = pending.priority == LoadSchedulingPriority::Urgent
-                          ? (admitted ? internal_load_admission_queue_wait_seconds_urgent_admitted
-                                      : internal_load_admission_queue_wait_seconds_urgent_cancelled)
-                      : high ? (admitted ? internal_load_admission_queue_wait_seconds_high_admitted
-                                         : internal_load_admission_queue_wait_seconds_high_cancelled)
-                             : (admitted ? internal_load_admission_queue_wait_seconds_low_admitted
-                                         : internal_load_admission_queue_wait_seconds_low_cancelled);
+                          ? (admitted ? monitor::internal_load_admission_queue_wait_seconds_urgent_admitted
+                                      : monitor::internal_load_admission_queue_wait_seconds_urgent_cancelled)
+                      : high ? (admitted ? monitor::internal_load_admission_queue_wait_seconds_high_admitted
+                                         : monitor::internal_load_admission_queue_wait_seconds_high_cancelled)
+                             : (admitted ? monitor::internal_load_admission_queue_wait_seconds_low_admitted
+                                         : monitor::internal_load_admission_queue_wait_seconds_low_cancelled);
     histogram.Observe(std::chrono::duration<double>(finished_at - pending.queued_at).count());
 }
 

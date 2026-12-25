@@ -14,9 +14,172 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+
 #include "../../src/cachinglayer/LoadPressure.h"
+#include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionMetrics.h"
+
+namespace milvus::cachinglayer {
+namespace {
+using namespace std::chrono_literals;
+constexpr auto high = LoadSchedulingPriority::High;
+
+TEST(LoadAdmissionPacer, ModeChangesKeepConfiguredCapacity) {
+    auto& controller = LoadAdmissionController::GetInstance();
+    controller.SetCapacityBytes(1024);
+    controller.SetCapacitySlots(8);
+    auto reset = folly::makeGuard([&] {
+        controller.SetPacingMode(LoadPacingMode::Disabled);
+        controller.SetCapacityBytes(0);
+        controller.SetCapacitySlots(0);
+    });
+    for (auto mode : {LoadPacingMode::Observe, LoadPacingMode::Enforce, LoadPacingMode::Disabled}) {
+        controller.SetPacingMode(mode);
+        EXPECT_EQ(controller.CapacityBytes(), 1024);
+        EXPECT_EQ(controller.CapacitySlots(), 8);
+        controller.UpdateMetrics();
+        EXPECT_EQ(monitor::internal_load_admission_target_slots.Value(), 8);
+        EXPECT_EQ(monitor::internal_load_admission_target_bytes.Value(), 1024);
+    }
+}
+#ifdef __linux__
+TEST(LoadAdmissionPacer, CgroupPressureAndLiveAdmissions) {
+    namespace fs = std::filesystem;
+    char temp[] = "/tmp/mcl-pressure-XXXXXX";
+    ASSERT_NE(mkdtemp(temp), nullptr);
+    const fs::path root = temp;
+    auto cleanup = folly::makeGuard([&] { fs::remove_all(root); });
+    const auto group = root / "qn";
+    fs::create_directory(group);
+    const auto membership = root / "cgroup";
+    std::ofstream(membership) << "0::/qn\n";
+    const auto set = [](const char* key, const fs::path& value) {
+        const auto* old = std::getenv(key);
+        std::optional<std::string> previous;
+        if (old) {
+            previous = old;
+        }
+        setenv(key, value.c_str(), 1);
+        return folly::makeGuard([key, previous] {
+            if (previous) {
+                setenv(key, previous->c_str(), 1);
+            } else {
+                unsetenv(key);
+            }
+        });
+    };
+    auto cg = set("MCL_CGROUP_ROOT", root);
+    auto proc = set("MCL_PROC_CGROUP", membership);
+    std::ofstream(group / "cpu.stat") << "usage_usec 12345\n";
+    std::ofstream(group / "cpu.pressure") << "some avg10=0.02 total=10000\n";
+    std::ofstream(group / "io.pressure") << "some total=0\n";
+    const auto publish = [&](int64_t total) {
+        std::ofstream(group / "next") << "some total=" << total << "\nfull total=" << total << "\n";
+        fs::rename(group / "next", group / "memory.pressure");
+    };
+    publish(0);
+    ASSERT_TRUE(internal::ReadPressureCounters());
+    std::ofstream(group / "cpu.stat") << "usage_usec 10\nnr_periods 2\nnr_periods 6\nthrottled_usec 0\n";
+    EXPECT_FALSE(internal::ReadPressureCounters());
+    std::ofstream(group / "cpu.stat") << "usage_usec 22\nnr_periods 6\n";
+    EXPECT_FALSE(internal::ReadPressureCounters());
+    std::ofstream(group / "cpu.stat") << "usage_usec 22\nnr_periods 6\nnr_throttled 3\nthrottled_usec 3000\n";
+    const auto counters = internal::ReadPressureCounters();
+    ASSERT_TRUE(counters);
+    EXPECT_EQ(counters->throttled, 3);
+    EXPECT_EQ(counters->throttled_us, 3000);
+
+    auto& controller = LoadAdmissionController::GetInstance();
+    constexpr size_t mib = 1 << 20;
+    controller.SetCapacityBytes(128 * mib);
+    controller.SetCapacitySlots(8);
+    auto reset = folly::makeGuard([&] {
+        controller.SetPacingMode(LoadPacingMode::Disabled);
+        controller.SetCapacityBytes(0);
+        controller.SetCapacitySlots(0);
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const auto pressure_time = [&] {
+        const auto delta = std::chrono::steady_clock::now() - start;
+        return std::chrono::duration_cast<std::chrono::microseconds>(delta).count() / 10;
+    };
+    for (auto mode : {LoadPacingMode::Observe, LoadPacingMode::Enforce}) {
+        auto lease = folly::coro::blockingWait(controller.AcquireAsync({96 * mib, 6}, high));
+        controller.SetPacingMode(mode);
+        const auto shrink_deadline = std::chrono::steady_clock::now() + 8s;
+        do {
+            publish(pressure_time());
+            std::this_thread::sleep_for(40ms);
+            controller.UpdateMetrics();
+        } while (monitor::internal_load_admission_target_slots.Value() == 8 &&
+                 std::chrono::steady_clock::now() < shrink_deadline);
+        ASSERT_EQ(monitor::internal_load_admission_target_slots.Value(), 6);
+        ASSERT_EQ(monitor::internal_load_admission_target_bytes.Value(), 96 * mib);
+        EXPECT_EQ(controller.CapacityBytes(), 128 * mib);
+        EXPECT_EQ(controller.CapacitySlots(), 8);
+        for (auto req : {LoadAdmissionRequest{1, 0}, LoadAdmissionRequest{0, 1}}) {
+            bool ok = controller.TryAcquire(req, high);
+            EXPECT_EQ(ok, mode == LoadPacingMode::Observe);
+            if (ok) {
+                controller.Release(req);
+            }
+        }
+        if (mode == LoadPacingMode::Enforce) {
+            lease.Release();
+            ASSERT_TRUE(controller.TryAcquire({110 * mib, 8}, high));
+            controller.Release({110 * mib, 8});
+            EXPECT_FALSE(controller.TryAcquire({1, 9}, high));
+            lease = folly::coro::blockingWait(controller.AcquireAsync({96 * mib, 6}, high));
+
+            // Keep the original lease throughout recovery. No retries or releases
+            // should be needed for the controller to notice outstanding demand.
+            auto queued = controller.AcquireAsync({1, 1}, high);
+            // The first interval after enqueue is still busy.
+            publish(pressure_time() + 50000);
+            ASSERT_FALSE(queued.isReady());
+            const auto deadline = std::chrono::steady_clock::now() + 9s;
+            while (!queued.isReady() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(50ms);
+            }
+            ASSERT_TRUE(queued.isReady());
+            auto recovered = folly::coro::blockingWait(std::move(queued));
+            controller.UpdateMetrics();
+            EXPECT_EQ(monitor::internal_load_admission_target_slots.Value(), 7);
+            EXPECT_EQ(monitor::internal_load_admission_target_bytes.Value(), 104 * mib);
+        }
+        if (mode == LoadPacingMode::Observe) {
+            fs::remove(group / "cpu.pressure");
+            const auto deadline = std::chrono::steady_clock::now() + 4s;
+            do {
+                std::this_thread::sleep_for(50ms);
+                controller.UpdateMetrics();
+            } while (monitor::internal_load_admission_target_slots.Value() != 8 &&
+                     std::chrono::steady_clock::now() < deadline);
+            EXPECT_EQ(monitor::internal_load_admission_pacing_sample_valid.Value(), 0);
+            EXPECT_EQ(monitor::internal_load_admission_target_slots.Value(), 8);
+            EXPECT_EQ(monitor::internal_load_admission_target_bytes.Value(), 128 * mib);
+            std::ofstream(group / "cpu.pressure") << "some total=10000\n";
+        }
+        auto waiting = controller.AcquireAsync({10 * mib, 2}, high);
+        EXPECT_EQ(waiting.isReady(), mode == LoadPacingMode::Observe);
+        controller.SetPacingMode(LoadPacingMode::Disabled);
+        ASSERT_TRUE(waiting.isReady());
+        auto next = folly::coro::blockingWait(std::move(waiting));
+    }
+}
+#endif
+}  // namespace
+}  // namespace milvus::cachinglayer
 
 namespace milvus::cachinglayer::internal {
 using namespace std::chrono_literals;

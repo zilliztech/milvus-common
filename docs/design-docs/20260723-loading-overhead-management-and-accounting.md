@@ -769,6 +769,46 @@ CacheSlot can also register memory and file with separate Groups and separate po
 
 When no shared ownership or later replacement is needed, omitting the dimension is simpler than creating a Passthrough Group.
 
+### 11.5 Optional pacing under cgroup pressure
+
+The host selects a mode on the existing controller. The same method starts, switches and stops pacing.
+
+```cpp
+auto& admission = LoadAdmissionController::GetInstance();
+admission.SetPacingMode(LoadPacingMode::Observe);
+admission.SetPacingMode(LoadPacingMode::Enforce);
+admission.SetPacingMode(LoadPacingMode::Disabled);
+```
+
+Use a configuration thread and disable pacing before tearing down the host. A mode change can join the sampler or resume load continuations inline. Never make this call from a load continuation or while holding locks needed by one.
+
+| Mode | Sampler | Limits for new leases |
+| --- | --- | --- |
+| Disabled (default) | Stopped | Configured capacities |
+| Observe | Calculates targets | Configured capacities |
+| Enforce | Calculates targets | Current targets |
+
+The controller still owns the queues, priority order, leases and outstanding reservations. Its private pacer adjusts two targets under the admission lock. It neither resizes executors nor cancels existing leases. Each target starts at its configured capacity. A zero capacity keeps that dimension unlimited. Changing a configured capacity resets its target. Switching modes resets both. Reapplying an unchanged setting preserves the running targets.
+
+`CapacityBytes()`, `CapacitySlots()` and the shared overhead Groups keep using configured limits so a later recovery cannot exceed the resources covered by the policy. A request may exceed a target when it is alone in that dimension. A slot request above the **configured** capacity still waits for a configuration change or cancellation. Existing oversized-byte semantics are unchanged. When a target rises, the controller retries queued work and resolves promises outside the admission lock.
+
+#### Signals and control
+
+One sampler reads the process's unified cgroup under `/sys/fs/cgroup` once per second during active work. File reads run outside the admission lock. The inputs cover all processes in that cgroup. They do not identify which operation caused the pressure.
+
+- Stall fractions use the change in Linux PSI `total` divided by elapsed microseconds. `some` measures time with at least one task stalled. `full` measures time with all non-idle tasks stalled.
+- CPU quota signals use the ratio `Δnr_throttled / Δnr_periods` and aggregate throttled microseconds per elapsed microsecond. The latter can exceed one. If the CPU controller omits all bandwidth counters, CPU PSI remains available.
+- Idle sampling, unsupported platforms, missing or invalid samples, a counter reset, a cgroup change or a sample interval outside 0.5–1.5 seconds restore configured limits and clear history. There is no fallback to host PSI.
+
+| Target | Reduce after two consecutive busy samples | Recover after five consecutive healthy samples with demand |
+| --- | --- | --- |
+| Transient bytes | Memory some ≥ 5% or memory full ≥ 1% | Memory some < 1% and memory full < 0.1% |
+| Slots | Memory full ≥ 1%, CPU some ≥ 50%, or CPU some ≥ 20% together with ≥ 20% throttled periods and ≥ 10 ms throttled per second | Healthy memory, CPU some < 10%, throttled periods < 10% and I/O some < 20% |
+
+A reduction multiplies the target by 0.75, rounded down, with at least three samples between reductions. Floors are 32 MiB and one slot, each capped by the configured capacity. A healthy window with a request blocked by that target (or a predicted block in Observe) adds one sixteenth of the configured capacity, at least one unit and never above capacity. I/O pressure alone inhibits slot growth because PSI cannot distinguish productive I/O overlap from saturation. These thresholds are initial policy choices pending workload calibration.
+
+Use `internal_load_admission_pacing_mode` (0 disabled, 1 observe, 2 enforce) and `internal_load_admission_target_{bytes,slots}` alongside existing configured capacity, reservations, queue age and wait histograms. Check `internal_load_admission_pacing_sample_valid` before interpreting the pressure gauges. Compare throughput and foreground latency under a fixed workload before enabling enforcement.
+
 ---
 
 ## 12. Correctness Invariants

@@ -39,7 +39,7 @@ DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_reserved_bytes,
 DEFINE_PROMETHEUS_GAUGE(internal_load_admission_reserved_bytes, internal_load_admission_reserved_bytes, {});
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_capacity_bytes,
-                               "[cpp]Effective transient byte capacity; zero means unlimited");
+                               "[cpp]Configured transient byte capacity; zero means unlimited");
 DEFINE_PROMETHEUS_GAUGE(internal_load_admission_capacity_bytes, internal_load_admission_capacity_bytes, {});
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_reserved_slots,
@@ -47,8 +47,49 @@ DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_reserved_slots,
 DEFINE_PROMETHEUS_GAUGE(internal_load_admission_reserved_slots, internal_load_admission_reserved_slots, {});
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_capacity_slots,
-                               "[cpp]Effective load slot capacity; zero means unlimited");
+                               "[cpp]Configured load slot capacity; zero means unlimited");
 DEFINE_PROMETHEUS_GAUGE(internal_load_admission_capacity_slots, internal_load_admission_capacity_slots, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_target_slots, "[cpp]Pacer slot target before mode selection");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_target_slots, internal_load_admission_target_slots, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_target_bytes,
+                               "[cpp]Pacer transient byte target before mode selection");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_target_bytes, internal_load_admission_target_bytes, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_pacing_mode,
+                               "[cpp]Load pacing mode (0 disabled, 1 observe, 2 enforce)");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_pacing_mode, internal_load_admission_pacing_mode, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_cpu_stall_ratio,
+                               "[cpp]Fraction of time with runnable tasks stalled on CPU");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_cpu_stall_ratio, internal_load_admission_cpu_stall_ratio, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_memory_stall_ratio,
+                               "[cpp]Fraction of time with tasks stalled on memory");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_memory_stall_ratio, internal_load_admission_memory_stall_ratio, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_memory_full_ratio,
+                               "[cpp]Fraction of time with all non-idle tasks stalled on memory");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_memory_full_ratio, internal_load_admission_memory_full_ratio, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_io_stall_ratio,
+                               "[cpp]Fraction of time with tasks stalled on I/O");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_io_stall_ratio, internal_load_admission_io_stall_ratio, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_throttled_period_ratio,
+                               "[cpp]Fraction of CPU periods throttled by quota");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_throttled_period_ratio, internal_load_admission_throttled_period_ratio,
+                        {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_throttled_seconds_per_second,
+                               "[cpp]Aggregate cgroup CPU throttled seconds per elapsed second");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_throttled_seconds_per_second,
+                        internal_load_admission_throttled_seconds_per_second, {});
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_pacing_sample_valid,
+                               "[cpp]Whether the last active load pressure sample was valid");
+DEFINE_PROMETHEUS_GAUGE(internal_load_admission_pacing_sample_valid, internal_load_admission_pacing_sample_valid, {});
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_load_admission_pending_requests,
                                "[cpp]Queued load requests holding no reservation");
