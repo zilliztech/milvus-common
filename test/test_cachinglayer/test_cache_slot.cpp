@@ -4,6 +4,7 @@
 #include <folly/coro/Task.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/InlineExecutor.h>
+#include <folly/executors/ManualExecutor.h>
 #include <folly/futures/Future.h>
 #include <gtest/gtest.h>
 
@@ -645,6 +646,17 @@ TEST_F(CacheSlotTest, MixedFutureRemainsLazyAndDroppedPinsDoNotBlockRetry) {
         EXPECT_EQ(cells->get_cell_of(20)->data, 10);
         EXPECT_EQ(translator_->GetCellsCallCount(), loads + 1);
     }
+}
+
+TEST_F(CacheSlotTest, DirectAccountingFailureAllowsRetry) {
+    translator_->SetCellsStorageBytesThrowOnCid(0);
+    EXPECT_THROW(cache_slot_->PinOneCellDirect(nullptr, 10), std::runtime_error);
+    EXPECT_EQ(translator_->GetCellsCallCount(), 0);
+
+    translator_->SetCellsStorageBytesThrowOnCid(-1);
+    auto retry = cache_slot_->PinCells(nullptr, {10}).via(&folly::InlineExecutor::instance());
+    ASSERT_TRUE(retry.isReady());
+    EXPECT_EQ(std::move(retry).get()->get_cell_of(10)->cid, 0);
 }
 
 TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
@@ -3795,6 +3807,35 @@ TEST_F(CacheSlotReleaseTest, SkipsFailedVictimWhenAnotherCanRelease) {
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
     EXPECT_EQ(slot->PinOneCellDirect(nullptr, 0)->get_cell_of(0), cells[0]);
     dlist->ReleaseLoadingResource({50, 0});
+}
+
+TEST(CacheSlotReclamationTest, BonusDoesNotBlockPendingReservation) {
+    const ResourceUsage capacity{80, 0};
+    auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+    auto translator = std::make_unique<MockTranslator>(std::vector<std::pair<cid_t, int64_t>>{{0, 30}, {1, 50}},
+                                                       std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}},
+                                                       "bonus_overlap", StorageType::MEMORY);
+    auto* observed = translator.get();
+    observed->SetExtraReturnCids({{0, {1}}});
+    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false,
+                                                      std::chrono::seconds(2), std::chrono::milliseconds(0));
+    folly::ManualExecutor executor;
+    auto pending = slot->PinCells(nullptr, {1}).via(&executor);
+    observed->SetLoadStartCallback([&] {
+        if (observed->GetCellsCallCount() == 1) {
+            // Claim cell 1 while the combined load holds all 80 bytes.
+            executor.drain();
+            EXPECT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 1);
+        }
+    });
+    auto first = slot->PinOneCellDirect(nullptr, 0);
+    EXPECT_FALSE(slot->IsCached(1));
+    auto second = std::move(pending).getVia(&executor);
+    EXPECT_EQ(first->get_cell_of(0)->cid, 0);
+    EXPECT_EQ(second->get_cell_of(1)->cid, 1);
+    EXPECT_EQ(observed->GetRequestedCids(), (std::vector<std::vector<cid_t>>{{0, 1}, {1}}));
+    EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), capacity);
+    EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
 }
 
 TEST(CacheSlotReclamationTest, RevisitsSkippedCellWhenSelectedVictimsRefuseRelease) {

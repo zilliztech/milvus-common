@@ -181,11 +181,7 @@ class DList : public std::enable_shared_from_this<DList> {
     RefundLoadedResource(const ResourceUsage& size);
 
     // Caller must guarantee that the current thread holds the lock of list_node->mtx_.
-    // touchItem is used in 2 places:
-    // 1. when a loaded cell is pinned/unpinned, we need to touch it to refresh the LRU order.
-    //    we don't update used_resources_ here.
-    // 2. when a cell is loaded as a bonus, we need to touch it to insert into the LRU and update
-    //    used_resources_ to track the memory usage(usage of such cell is not counted during reservation).
+    // A final unpin or publication of an unpinned bonus adds its size to the evictable total.
     // force_touch is used to force a DList touch event, mainly for testing.
     //
     // If the item is really touched by DList, its last_touch_ time will be updated.

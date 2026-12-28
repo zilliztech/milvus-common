@@ -606,7 +606,7 @@ DList::backgroundLoop() {
         std::vector<WaitingRequestCompletion> completions;
         {
             std::unique_lock lock(list_mtx_);
-            // 2. Physical memory pressure and release refusals can clear without a cache notification.
+            // 2. Memory pressure, release refusals and node lock contention can clear without a notification.
             if (std::chrono::steady_clock::now() >= next_eviction) {
                 // shortcut: Periodic retries scan the shared queue; split it if mixed-queue retries become costly.
                 retry_requested |= periodic_retry_needed_;
@@ -760,6 +760,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
         evict_expired_items ? (std::chrono::steady_clock::now() - eviction_config_.cache_cell_unaccessed_survival_time)
                             : std::chrono::steady_clock::time_point::min();
 
+    bool skipped_locked_node = false;
     bool first_node_checked = false;
     // current_node_time is initialized when first_node_checked is set to true.
     std::chrono::steady_clock::time_point current_node_time;
@@ -775,7 +776,7 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
         auto& lock = item_locks.emplace_back(it->mtx_, std::try_to_lock);
 
         if (!lock.owns_lock()) {
-            // Failed to acquire lock, node is being used, skip it
+            skipped_locked_node = true;
             item_locks.pop_back();
             continue;
         }
@@ -803,6 +804,11 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
         if (size_to_evict.CanHold(expected_eviction) && (!evict_expired_items || current_node_time >= time_threshold)) {
             break;
         }
+    }
+    if (skipped_locked_node && !size_to_evict.CanHold(min_eviction)) {
+        // Read-only probes release their node lock without notifying reservation waiters.
+        periodic_retry_needed_ = true;
+        return {};
     }
     if (!size_to_evict.AnyGTZero()) {
         // Do not spam log during eviction loop.

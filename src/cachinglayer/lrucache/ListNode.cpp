@@ -173,7 +173,7 @@ ListNode::set_error(folly::exception_wrapper error) {
             }
             case State::CACHED:
             case State::LOADED: {
-                // may be successfully loaded/cached by another thread as a bonus, they will update used memory.
+                // A batch can fail after publishing some of its cells.
                 return;
             }
             default:
@@ -210,7 +210,7 @@ ListNode::unpin() {
     {
         std::unique_lock<std::shared_mutex> lock(mtx_);
         if (pin_count_.fetch_sub(1) == 1 && evictable_ && (state_ == State::LOADED || state_ == State::CACHED)) {
-            touch_to_dlist(true);
+            touch_to_dlist();
             made_evictable = true;
         }
     }
@@ -226,12 +226,8 @@ ListNode::notify_waiting_requests() {
 
 // ListNode::touch_to_dlist() should only be called when evictable_ is true
 void
-ListNode::touch_to_dlist(bool update_evictable_memory) {
-    std::optional<ResourceUsage> size = std::nullopt;
-    if (update_evictable_memory) {
-        size = loaded_size_;
-    }
-    dlist_->touchItem(this, false, size);
+ListNode::touch_to_dlist() {
+    dlist_->touchItem(this, false, loaded_size_);
     state_ = State::CACHED;
 }
 

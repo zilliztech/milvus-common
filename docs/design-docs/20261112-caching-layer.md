@@ -35,7 +35,7 @@ Callers obtain a `CellAccessor` through `PinCells()`, `PinAllCells()`, or synchr
 
 Both `LOADED` and `CACHED` indicate loaded data. `CACHED` relates to DList management, not the absence of readers. Evictability also depends on the pin count; the state name alone does not establish access protection.
 
-A Translator can request additional cells through `bonus_cells_to_be_loaded()`. Reservation with bonus cells first uses a zero timeout; if admission fails, the request falls back to essential cells and re-estimates the batch. Bonus sets from different loads can overlap. If a bonus cell satisfies an in-flight request, the publisher completes the shared promise after unlocking the node. A later failure of the original load cannot undo that success. Ordinary request coalescing does not imply that all sources of loading are always deduplicated.
+A Translator can request additional cells through `bonus_cells_to_be_loaded()`. Reservation with bonus cells first uses a zero timeout; if admission fails, the request falls back to essential cells and re-estimates the batch. A bonus result is installed only if the cell is still `NOT_LOADED` under its node lock. If another request has claimed the cell, that request already holds a pin and may still be waiting for capacity. Charging the bonus could prevent it from ever reserving enough space. Discarding the bonus can duplicate I/O, but leaves the claiming request responsible for completing all its waiters with its own result or error.
 
 The optional admission timeout on `PinCells()` applies to new loads claimed by
 that call. Omission uses the slot default; zero rejects unavailable resources

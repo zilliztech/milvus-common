@@ -219,8 +219,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 cid = cell_id_of(uid);
             }
         }
+        // A failed storage lookup must not leave an unfulfilled load claim.
+        const auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         auto [need_load, result] = cells_[cid]->pin();
-        auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         if (need_load) {
             monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_).Increment(cell_storage_bytes);
         } else {
@@ -703,11 +704,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             return cell_.get();
         }
 
-        // Be careful that even though only a single thread can request loading a cell,
-        // it is still possible that multiple threads call set_cell() concurrently.
-        // For example, 2 RunLoad() calls tries to download cell 4 and 6, and both decided
-        // to also download cell 5, if they finished at the same time, they will call set_cell()
-        // of cell 5 concurrently.
+        // Concurrent batches may return the same cell as a bonus.
         void
         set_cell(std::unique_ptr<CellT> cell, bool requesting_thread) {
             mark_loaded(
@@ -736,7 +733,6 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                     monitor::cache_cell_loaded_count(slot_->cell_data_type_, slot_->storage_type_).Increment();
                 },
                 requesting_thread);
-            LOG_TRACE("[MCL] CacheSlot Cell loaded: key={}, size={}", key(), loaded_size_.ToString());
         }
 
         void

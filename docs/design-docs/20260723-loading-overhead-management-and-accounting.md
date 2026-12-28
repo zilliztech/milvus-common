@@ -662,7 +662,7 @@ Waiters are reprocessed after events that can change either available capacity o
 - eviction progress;
 - timeout or cancellation cleanup.
 
-Physical memory pressure and a cell's refusal to release resources can both clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for either reason requests another periodic check.
+Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
 Retired waiter objects are destroyed after releasing `list_mtx_` so cancellation callbacks cannot deadlock during destruction.
 
