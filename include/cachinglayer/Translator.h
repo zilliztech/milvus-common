@@ -92,20 +92,6 @@ class Translator {
     virtual LoadingResourceUsage
     estimated_loading_usage(const std::vector<cid_t>& cids) const = 0;
 
-    /**
-     * @brief Estimate a cold load, optionally awaiting independently admitted dependencies.
-     * @param ctx Borrowed until completion, may be null.
-     * @param cids Borrowed batch, which may be retried without bonus cells.
-     * @note The default calls estimated_loading_usage() on the awaiting executor.
-     * This batch has no reservation yet. Avoid loading its payload or introducing cyclic dependencies.
-     * Overrides must support concurrent batches, drain issued work on failure, and
-     * keep the estimate valid through get_cells_async() completion. Warmup uses the same path.
-     */
-    virtual folly::coro::Task<LoadingResourceUsage>
-    estimated_loading_usage_async(OpContext* ctx, const std::vector<cid_t>& cids) const {
-        co_return estimated_loading_usage(cids);
-    }
-
     // must be unique to identify a CacheSlot.
     virtual const std::string&
     key() const = 0;

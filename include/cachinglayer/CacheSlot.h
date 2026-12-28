@@ -573,7 +573,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         const auto essential_count = loading_cids.size();
         loading_cids.insert(loading_cids.end(), bonus_cids.begin(), bonus_cids.end());
         check_cancelled();
-        auto usage = co_await translator_->estimated_loading_usage_async(ctx, loading_cids);
+        auto usage = translator_->estimated_loading_usage(loading_cids);
         check_cancelled();
 
         // Zero-resource cells are charged by set_cell() after loading.
@@ -625,7 +625,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             loading_cids.resize(essential_count);
             // Batch peaks need not be additive, so estimate the actual retry request.
             check_cancelled();
-            usage = co_await translator_->estimated_loading_usage_async(ctx, loading_cids);
+            usage = translator_->estimated_loading_usage(loading_cids);
             check_cancelled();
             reservation =
                 co_await dlist_->ReserveLoadingResourceWithTimeout(usage, loadingOverheadConfig(), timeout, ctx);
