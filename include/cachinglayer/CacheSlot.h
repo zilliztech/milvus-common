@@ -475,6 +475,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 for (auto cid : need_load_cids) {
                     cells_[cid]->set_error(error);
                 }
+                // Other loads may need to evict cells pinned by this failed batch.
+                throw;
             }
         }
 

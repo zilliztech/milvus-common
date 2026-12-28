@@ -3953,6 +3953,45 @@ TEST_F(CacheSlotAdmissionTimeoutTest, ZeroOverrideRejectsInsteadOfWaiting) {
     Check(std::chrono::milliseconds(-1), std::chrono::milliseconds(0), false);
 }
 
+TEST_F(CacheSlotAdmissionTimeoutTest, FailedBatchReleasesHitBeforeWaitingForSharedLoad) {
+    using namespace std::chrono_literals;
+    const ResourceUsage capacity{100, 0};
+    auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{});
+    auto translator = std::make_unique<MockTranslator>(
+        std::vector<std::pair<cid_t, int64_t>>{{0, 50}, {1, 50}, {2, 20}, {3, 40}, {4, 10}},
+        std::unordered_map<cl_uid_t, cid_t>{{0, 0}, {1, 1}, {2, 2}, {3, 3}, {4, 4}}, "shared_load",
+        StorageType::MEMORY);
+    auto slot = std::make_shared<CacheSlot<TestCell>>(std::move(translator), dlist.get(), true, true, false, 2s, 0ms);
+    slot->PinOneCellDirect(nullptr, 0);
+    auto held = slot->PinOneCellDirect(nullptr, 1);
+
+    // Loading cells 2 and 3 requires evicting both 0 and 1.
+    folly::ManualExecutor executor;
+    auto owner = slot->PinCells(nullptr, {2, 3}).via(&executor);
+    executor.drain();
+    ASSERT_EQ(DListTestFriend::get_waiting_request_count(*dlist), 1);
+
+    // This batch pins 0 and joins 2, but cannot reserve space for 4.
+    auto failed = slot->PinCells(nullptr, {0, 2, 4}, 0ms).via(&executor);
+    executor.drain();
+    EXPECT_TRUE(failed.isReady());
+    EXPECT_FALSE(owner.isReady());
+    held.reset();
+    try {
+        std::move(failed).getVia(&executor);
+        FAIL() << "expected cell 4 admission to fail";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::InsufficientResource);
+    }
+    auto cells = std::move(owner).getVia(&executor);
+    EXPECT_EQ(cells->get_cell_of(2)->cid, 2);
+    EXPECT_EQ(cells->get_cell_of(3)->cid, 3);
+    cells.reset();
+    EXPECT_TRUE(slot->ManualEvict(2));
+    EXPECT_TRUE(slot->ManualEvict(3));
+    EXPECT_EQ(DListTestFriend::get_using_memory(*dlist), ResourceUsage{});
+}
+
 TEST_F(CacheSlotAdmissionTimeoutTest, PositiveOverrideWaitsDespiteZeroDefault) {
     Check(std::chrono::milliseconds(0), std::chrono::milliseconds(5000), true);
 }

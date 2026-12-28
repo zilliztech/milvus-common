@@ -42,6 +42,11 @@ that call. Omission uses the slot default; zero rejects unavailable resources
 with `InsufficientResource`. Existing shared loads retain their own policy.
 This timeout controls resource admission and sets no I/O deadline.
 
+If a batch's own load fails, it notifies waiters for its unfinished cells and
+returns the original error without waiting for loads owned by other requests.
+This releases pins on cache hits that those requests may need to evict.
+The other loads continue independently.
+
 ## 3. Access Lifetime
 
 CellAccessor holds both a `shared_ptr` to the Slot and NodePins for its cells. Pins are destroyed before the Slot reference, keeping nodes alive during unpin. Returned cell pointers do not carry independent ownership: keep the accessor alive throughout their use. Accessing a cell outside the accessor's protected set is undefined behavior.
