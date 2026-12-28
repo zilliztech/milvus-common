@@ -473,6 +473,29 @@ TEST(DListInlineCompletionTest, CancellationNotifiesBeforeRequestLeavesQueue) {
     EXPECT_EQ(DLF::get_loading_memory(*dlist), ResourceUsage{});
 }
 
+TEST(DListInlineCompletionTest, BonusCompletesClaimEvenWhenOwnerFails) {
+    struct Node : MockListNode {
+        using ListNode::mark_loaded;
+        using ListNode::set_error;
+        using MockListNode::MockListNode;
+    };
+    auto dlist = std::make_shared<DList>(true, ResourceUsage{100, 0}, ResourceUsage{80, 0}, ResourceUsage{90, 0},
+                                         EvictionConfig{});
+    ::testing::NiceMock<Node> node(dlist.get());
+    auto claim = [&] {
+        return std::get<folly::SemiFuture<ListNode::NodePin>>(node.pin().second)
+            .via(&folly::InlineExecutor::instance());
+    };
+    auto owner = claim();
+    auto waiter = claim();
+    node.mark_loaded([] {}, false);
+    node.set_error(folly::make_exception_wrapper<std::runtime_error>("estimate failed"));
+    ASSERT_TRUE(owner.isReady());
+    ASSERT_TRUE(waiter.isReady());
+    EXPECT_NO_THROW(std::move(owner).get());
+    EXPECT_NO_THROW(std::move(waiter).get());
+}
+
 TEST(DListInlineCompletionTest, BonusPublicationNotifiesAfterNodeUnlock) {
     class BonusNode : public MockListNode {
      public:

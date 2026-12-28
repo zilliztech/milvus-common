@@ -178,7 +178,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     }
 
     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
-    /// Loaded cells return ready pins; missing cells load only when the future is driven.
+    /// Defer pinning until consumption so a later future cannot prevent an earlier load from evicting its cells.
     /// ctx is borrowed until completion.
     /// timeout_override controls resource admission for loads claimed by this call only;
     /// it does not time out I/O or change an existing shared load. Omitted uses the slot default.
@@ -192,9 +192,6 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         return folly::makeSemiFutureWith([&] {
             RecordAccessEvent();
             auto cids = ResolveCellIds(uids);
-            if (auto pins = TryPinLoadedCells(ctx, cids)) {
-                return folly::makeSemiFuture(std::move(pins));
-            }
             return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids),
                                 timeout_override.value_or(loading_timeout_))
                 .semi();
@@ -325,34 +322,6 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  private:
     friend class CellAccessor<CellT>;
 
-    // Pin loaded cells under their eviction locks, or release partial pins on a miss.
-    std::shared_ptr<CellAccessor<CellT>>
-    TryPinLoadedCells(OpContext* ctx, const std::vector<cid_t>& cids) {
-        for (const auto cid : cids) {
-            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
-                ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
-                          translator_->key());
-            }
-        }
-        std::vector<internal::ListNode::NodePin> pins;
-        pins.reserve(cids.size());
-        for (const auto cid : cids) {
-            auto pin = cells_[cid]->try_pin_loaded();
-            if (!pin) {
-                return nullptr;
-            }
-            pins.push_back(std::move(*pin));
-        }
-        for (const auto cid : cids) {
-            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
-                .Increment(cells_[cid]->local_storage_bytes());
-        }
-        if (ctx && storage_usage_tracking_enabled_) {
-            ctx->storage_usage.scanned_total_bytes.fetch_add(translator_->cells_storage_bytes(cids));
-        }
-        return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(), std::move(pins));
-    }
-
     // Normalize borrowed UIDs before creating a task so it only retains unique cell IDs.
     [[nodiscard]] std::vector<cid_t>
     ResolveCellIds(const std::vector<uid_t>& uids) const {
@@ -462,22 +431,23 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
     PinInternal(OpContext* ctx, std::vector<cid_t> cids, std::chrono::milliseconds timeout) {
         std::vector<folly::SemiFuture<internal::ListNode::NodePin>> futures;
-        std::vector<internal::ListNode::NodePin> ready_pins;
+        std::vector<internal::ListNode::NodePin> all_pins;
         std::unordered_set<cid_t> need_load_cids;
         futures.reserve(cids.size());
-        ready_pins.reserve(cids.size());
+        all_pins.reserve(cids.size());
         need_load_cids.reserve(cids.size());
         for (const auto& cid : cids) {
-            if (cid >= static_cast<cid_t>(cells_.size())) {
+            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
                 ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
                           translator_->key());
             }
         }
 
+        double hit_bytes = 0;
         for (const auto& cid : cids) {
             auto [need_load, result] = cells_[cid]->pin();
             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
-                ready_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
+                all_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
             } else {
                 futures.push_back(std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result)));
             }
@@ -486,9 +456,12 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_)
                     .Increment(cells_[cid]->local_storage_bytes());
             } else {
-                monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
-                    .Increment(cells_[cid]->local_storage_bytes());
+                hit_bytes += cells_[cid]->local_storage_bytes();
             }
+        }
+
+        if (hit_bytes > 0) {
+            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_).Increment(hit_bytes);
         }
 
         if (!need_load_cids.empty()) {
@@ -502,13 +475,6 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                     cells_[cid]->set_error(error);
                 }
             }
-        }
-
-        std::vector<internal::ListNode::NodePin> all_pins;
-        all_pins.reserve(cids.size());
-
-        for (auto& pin : ready_pins) {
-            all_pins.push_back(std::move(pin));
         }
 
         std::exception_ptr first_error;

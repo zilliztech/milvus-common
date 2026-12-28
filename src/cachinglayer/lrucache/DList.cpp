@@ -493,7 +493,7 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
     // Even if the logical quota is also exceeded, eviction may satisfy it once physical memory recovers.
     // Request periodic retries now: tryEvict() can fail before reaching the post-eviction check below.
     if (physical_eviction_needed.AnyGTZero()) {
-        waiting_for_physical_memory_ = true;
+        periodic_retry_needed_ = true;
     }
 
     // Try once, then retry at most twice if actual memory usage is still too high.
@@ -550,7 +550,7 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
         logical_limit_exceeded = !max_resource_limit_.load().CanHold(required_resources);
         if (physical_eviction_needed.AnyGTZero()) {
             physical_eviction_needed = checkPhysicalMemoryLimit(size);
-            waiting_for_physical_memory_ |= physical_eviction_needed.AnyGTZero();
+            periodic_retry_needed_ |= physical_eviction_needed.AnyGTZero();
         }
     }
 
@@ -573,7 +573,7 @@ DList::reserveResourceInternalImpl(const ResourceUsage& size, std::function<void
 void
 DList::backgroundLoop() {
     folly::setThreadName("milvus-cache-bg");
-    // Use 500ms for a nonpositive interval so physical-memory waiters still get periodic retries.
+    // Use 500ms for a nonpositive interval so blocked waiters still get periodic retries.
     const auto eviction_interval = eviction_config_.eviction_interval.count() > 0 ? eviction_config_.eviction_interval
                                                                                   : std::chrono::milliseconds(500);
     auto next_eviction = std::chrono::steady_clock::now() + eviction_interval;
@@ -606,12 +606,10 @@ DList::backgroundLoop() {
         std::vector<WaitingRequestCompletion> completions;
         {
             std::unique_lock lock(list_mtx_);
-            // 2. On each periodic check, retry requests blocked by physical memory: other parts of
-            // the process may have freed memory without notifying DList. Do this even if periodic
-            // eviction is disabled. Requests blocked only by DList's quota wait for a notification.
+            // 2. Physical memory pressure and release refusals can clear without a cache notification.
             if (std::chrono::steady_clock::now() >= next_eviction) {
-                // shortcut: Physical retries scan the shared queue; split it if mixed-queue retries become costly.
-                retry_requested |= waiting_for_physical_memory_;
+                // shortcut: Periodic retries scan the shared queue; split it if mixed-queue retries become costly.
+                retry_requested |= periodic_retry_needed_;
                 if (eviction_enabled_ && eviction_config_.background_eviction_enabled) {
                     // At or above the high watermark, try to evict down to the low watermark.
                     // If eviction frees resources, also retry the waiting requests.
@@ -631,10 +629,10 @@ DList::backgroundLoop() {
                 next_eviction = std::chrono::steady_clock::now() + eviction_interval;
             }
             // 3. Start a requested scan once the previous scan and reinsertion are finished.
-            // Clear the physical-memory flag; reservation attempts set it again if still blocked.
+            // Clear the retry flag; reservation attempts set it again if still blocked.
             if (!scanning && !restoring && retry_requested) {
                 retry_requested = false;
-                waiting_for_physical_memory_ = false;
+                periodic_retry_needed_ = false;
                 scanning = true;
             }
             // 4. Process one batch under list_mtx_, then unlock before the next batch so other
@@ -834,10 +832,10 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
             expected_eviction.ToString(), min_eviction.ToString(), size_to_evict.ToString(), usageInfo());
     }
 
-    cachinglayer::monitor::cache_eviction_event_total(size_to_evict.storage_type()).Increment();
     ResourceUsage reclaimed;
     const auto release_node = [&](ListNode* list_node) {
         if (!list_node->try_release()) {
+            periodic_retry_needed_ = true;
             return false;
         }
         const auto size = list_node->loaded_size();
@@ -870,28 +868,31 @@ DList::tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min
             node = next;
         }
     }
-    size_to_evict = reclaimed;
+    if (!reclaimed.AnyGTZero()) {
+        return {};
+    }
+    cachinglayer::monitor::cache_eviction_event_total(reclaimed.storage_type()).Increment();
     // Refund logically evicted resources manually, waiting requests notification is left to caller.
-    total_loaded_size_ -= size_to_evict;
-    evictable_size_ -= size_to_evict;
+    total_loaded_size_ -= reclaimed;
+    evictable_size_ -= reclaimed;
     ClampNonNegative(total_loaded_size_, [&](const ResourceUsage& curr) {
         LOG_ERROR(
             "[MCL] total_loaded_size_ became negative after eviction: evicted_size={}, current_total_loaded={}, "
             "usage_info={}",
-            size_to_evict.ToString(), curr.ToString(), usageInfo());
+            reclaimed.ToString(), curr.ToString(), usageInfo());
     });
     ClampNonNegative(evictable_size_, [&](const ResourceUsage& curr) {
         LOG_ERROR(
             "[MCL] evictable_size_ became negative after eviction: evicted_size={}, current_evictable={}, "
             "usage_info={}",
-            size_to_evict.ToString(), curr.ToString(), usageInfo());
+            reclaimed.ToString(), curr.ToString(), usageInfo());
     });
 
-    LOG_TRACE("[MCL] Logically evicted size: {}", size_to_evict.ToString());
-    cachinglayer::monitor::cache_evicted_bytes_total(StorageType::MEMORY).Increment(size_to_evict.memory_bytes);
-    cachinglayer::monitor::cache_evicted_bytes_total(StorageType::DISK).Increment(size_to_evict.file_bytes);
+    LOG_TRACE("[MCL] Logically evicted size: {}", reclaimed.ToString());
+    cachinglayer::monitor::cache_evicted_bytes_total(StorageType::MEMORY).Increment(reclaimed.memory_bytes);
+    cachinglayer::monitor::cache_evicted_bytes_total(StorageType::DISK).Increment(reclaimed.file_bytes);
 
-    return size_to_evict;
+    return reclaimed;
 }
 
 bool
@@ -903,16 +904,13 @@ DList::UpdateMaxLimit(const ResourceUsage& new_limit) {
     {
         std::unique_lock<std::mutex> list_lock(list_mtx_);
         auto using_resources = total_loaded_size_.load() + total_loading_size_.load();
-        while (!new_limit.CanHold(using_resources)) {
-            // positive means amount owed
-            auto deficit = using_resources - new_limit;
-            // deficit is the hard limit of eviction, if we cannot evict deficit, we give
-            // up the limit change.
-            if (!tryEvict(deficit, deficit).AnyGTZero()) {
+        if (!new_limit.CanHold(using_resources)) {
+            const auto deficit = using_resources - new_limit;
+            tryEvict(deficit, deficit);
+            if (!new_limit.CanHold(total_loaded_size_.load() + total_loading_size_.load())) {
                 notifyWaitingRequests();
                 return false;
             }
-            using_resources = total_loaded_size_.load() + total_loading_size_.load();
         }
         LOG_INFO("[MCL] UpdateMaxLimit: from {} to {}", max_resource_limit_.load().ToString(), new_limit.ToString());
         max_resource_limit_ = new_limit;

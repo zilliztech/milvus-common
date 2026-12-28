@@ -109,24 +109,6 @@ ListNode::is_loaded_or_cached() const {
     return state_ == State::LOADED || state_ == State::CACHED;
 }
 
-std::optional<ListNode::NodePin>
-ListNode::try_pin_loaded() {
-    std::shared_lock<std::shared_mutex> lock(mtx_);
-    if (state_ != State::LOADED && state_ != State::CACHED) {
-        return std::nullopt;
-    }
-    return pin_loaded();
-}
-
-ListNode::NodePin
-ListNode::pin_loaded() {
-    const auto old_pin_count = pin_count_.fetch_add(1);
-    if (state_ == State::CACHED && old_pin_count == 0) {
-        dlist_->freezeItem(this, loaded_size_);
-    }
-    return NodePin(this);
-}
-
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin() {
     // must be called with lock acquired, and state must not be NOT_LOADED.
@@ -134,7 +116,11 @@ ListNode::pin() {
         switch (state_) {
             case State::CACHED:
             case State::LOADED: {
-                return std::make_pair(false, pin_loaded());
+                const auto old_pin_count = pin_count_.fetch_add(1);
+                if (state_ == State::CACHED && old_pin_count == 0) {
+                    dlist_->freezeItem(this, loaded_size_);
+                }
+                return std::make_pair(false, NodePin(this));
             }
             case State::LOADING: {
                 // Pin now to avoid taking the lock again in deferValue.

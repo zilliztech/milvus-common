@@ -59,9 +59,11 @@ struct TestCell {
     cid_t cid;
     ResourceUsage size;
     bool release_allowed = true;
+    int release_attempts = 0;
 
     bool
     TryRelease() noexcept {
+        ++release_attempts;
         return release_allowed;
     }
 
@@ -569,13 +571,19 @@ TEST_F(CacheSlotTest, Initialization) {
     ASSERT_EQ(cache_slot_->num_cells(), NUM_UNIQUE_CIDS);
 }
 
-TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
+TEST_F(CacheSlotTest, LoadedFuturePinsOnlyWhenConsumed) {
     cache_slot_->PinCellsDirect(nullptr, {10, 20});
     const auto loads = translator_->GetCellsCallCount();
+    auto& hits =
+        milvus::cachinglayer::monitor::cache_cell_access_hit_bytes_total(CellDataType::OTHER, StorageType::MEMORY);
+    const auto before = hits.Value();
     milvus::OpContext ctx;
     {
-        auto ready = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
-        EXPECT_TRUE(ready.isReady());
+        auto pending = cache_slot_->PinCells(&ctx, {10, 11, 20, 10});
+        EXPECT_FALSE(pending.isReady());
+        EXPECT_EQ(hits.Value(), before);
+        auto pins = std::move(pending).get();
+        EXPECT_EQ(hits.Value(), before + 200);
         EXPECT_FALSE(cache_slot_->ManualEvict(0));
         EXPECT_FALSE(cache_slot_->ManualEvict(1));
         EXPECT_EQ(translator_->GetCellsCallCount(), loads);
@@ -590,11 +598,11 @@ TEST_F(CacheSlotTest, LoadedFutureIsReadyAndRetainsPinsUntilDropped) {
 TEST_F(CacheSlotTest, LoadedFutureOwnsSlotUntilAccessorIsReleased) {
     cache_slot_->PinCellsDirect(nullptr, {10});
     std::weak_ptr<CacheSlot<TestCell>> weak = cache_slot_;
-    auto ready = cache_slot_->PinCells(nullptr, {10});
-    ASSERT_TRUE(ready.isReady());
+    auto pending = cache_slot_->PinCells(nullptr, {10});
+    ASSERT_FALSE(pending.isReady());
     cache_slot_.reset();
     EXPECT_FALSE(weak.expired());
-    auto cells = std::move(ready).get();
+    auto cells = std::move(pending).get();
     EXPECT_EQ(cells->get_cell_of(10)->data, 0);
     cells.reset();
     EXPECT_TRUE(weak.expired());
@@ -626,7 +634,7 @@ TEST_F(CacheSlotTest, LoadedAccountingFailureReleasesPinsAndAllowsRetry) {
     translator_->SetCellsStorageBytesThrowOnCid(1);
     milvus::OpContext ctx;
     auto failed = cache_slot_->PinCells(&ctx, {10, 20});
-    ASSERT_TRUE(failed.isReady());
+    ASSERT_FALSE(failed.isReady());
     EXPECT_THROW(std::move(failed).get(), std::runtime_error);
     EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
     EXPECT_TRUE(cache_slot_->ManualEvict(0));
@@ -3772,6 +3780,29 @@ class CacheSlotReleaseTest : public ::testing::Test {
     TestCell* cells[2];
 };
 
+TEST_F(CacheSlotReleaseTest, RetriesRefusedReleaseWithoutNotification) {
+    cells[0]->release_allowed = false;
+    cells[1]->release_allowed = false;
+    auto pending = dlist->ReserveLoadingResourceWithTimeout({50, 0}, std::chrono::seconds(2));
+    ASSERT_FALSE(pending.isReady());
+    {
+        auto lock = DListTestFriend::test_lock_list(dlist.get());
+        cells[1]->release_allowed = true;
+    }
+    ASSERT_TRUE(SemiInlineGet(std::move(pending)));
+    dlist->ReleaseLoadingResource({50, 0});
+}
+
+TEST_F(CacheSlotReleaseTest, UnconsumedHitDoesNotBlockEarlierMiss) {
+    ASSERT_TRUE(slot->ManualEvict(0));
+    ASSERT_TRUE(Reserve(60));
+    auto cold = slot->PinCells(nullptr, {0});
+    auto warm = slot->PinCells(nullptr, {1});
+    EXPECT_EQ(SemiInlineGet(std::move(cold))->get_cell_of(0)->cid, 0);
+    EXPECT_EQ(SemiInlineGet(std::move(warm))->get_cell_of(1)->cid, 1);
+    dlist->ReleaseLoadingResource({60, 0});
+}
+
 TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
     cells[0]->release_allowed = false;
     ASSERT_FALSE(slot->ManualEvict(0));
@@ -3787,7 +3818,10 @@ TEST_F(CacheSlotReleaseTest, ManualFailureRetainsCellAndCharge) {
 TEST_F(CacheSlotReleaseTest, AutomaticFailureCannotAdmitUnreclaimedBytes) {
     cells[0]->release_allowed = false;
     cells[1]->release_allowed = false;
+    auto& events = milvus::cachinglayer::monitor::cache_eviction_event_total(StorageType::MEMORY);
+    const auto before = events.Value();
     EXPECT_FALSE(Reserve(80));
+    EXPECT_EQ(events.Value(), before);
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{80, 0}));
     EXPECT_EQ(DListTestFriend::get_loading_memory(*dlist), ResourceUsage{});
 }
@@ -3851,6 +3885,7 @@ TEST_F(CacheSlotReleaseTest, LimitDecreaseChecksActualReclamation) {
     dlist->UpdateLowWatermark({0, 0});
     dlist->UpdateHighWatermark({0, 0});
     ASSERT_FALSE(dlist->UpdateMaxLimit({30, 0}));
+    EXPECT_EQ(cells[0]->release_attempts, 1);
     EXPECT_EQ(DListTestFriend::get_max_memory(*dlist), (ResourceUsage{100, 0}));
     EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), (ResourceUsage{40, 0}));
     cells[0]->release_allowed = true;
@@ -3928,10 +3963,10 @@ class CacheSlotAdmissionTimeoutTest : public ::testing::Test {
         auto retry = SemiInlineGet(slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0)));
         EXPECT_EQ(retry->get_cell_of(1)->cid, 1);
         auto warm = slot->PinCells(nullptr, {1}, std::chrono::milliseconds(0));
-        EXPECT_TRUE(warm.isReady());
+        EXPECT_FALSE(warm.isReady());
         EXPECT_FALSE(slot->ManualEvict(1));
         retry.reset();
-        warm = folly::SemiFuture<std::shared_ptr<CellAccessor<TestCell>>>::makeEmpty();
+        EXPECT_EQ(SemiInlineGet(std::move(warm))->get_cell_of(1)->cid, 1);
         EXPECT_TRUE(slot->ManualEvict(1));
         EXPECT_EQ(DListTestFriend::get_used_memory(*dlist), ResourceUsage{});
     }

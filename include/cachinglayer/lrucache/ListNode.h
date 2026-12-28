@@ -72,11 +72,6 @@ class ListNode {
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
-    // Atomically pin loaded data against eviction; a miss neither starts nor joins a load.
-    // The caller keeps this node alive until the returned pin is released.
-    std::optional<NodePin>
-    try_pin_loaded();
-
     const ResourceUsage&
     loaded_size() const;
 
@@ -149,8 +144,7 @@ class ListNode {
                     case State::LOADED:
                     case State::CACHED: {
                         // This state can only happen when this node is loaded/cached as a bonus.
-                        // touch() has been called by the bonus loading thread.
-                        promise = std::move(load_promise_);
+                        // The bonus publisher already took the promise.
                         break;
                     }
                     default:
@@ -179,7 +173,8 @@ class ListNode {
                         // thus we set up the state first.
                         cb();
                         state_ = State::LOADED;
-                        // the node that marked LOADING has already reserved memory, do not double count.
+                        // The owner may still be estimating resources and can fail after this publication.
+                        promise = std::move(load_promise_);
                         if (evictable_) {
                             touch_to_dlist(false);
                         }
@@ -222,10 +217,6 @@ class ListNode {
 
     void
     unpin();
-
-    // Requires mtx_ and LOADED/CACHED state; freezes the first pin against eviction.
-    NodePin
-    pin_loaded();
 
     // must be called under the lock of mtx_.
     void

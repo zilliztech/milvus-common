@@ -405,7 +405,7 @@ class DList : public std::enable_shared_from_this<DList> {
     const bool eviction_enabled_;
     const EvictionConfig eviction_config_;
 
-    bool waiting_for_physical_memory_{false};  // Protected by list_mtx_.
+    bool periodic_retry_needed_{false};  // Protected by list_mtx_.
 
     std::thread background_worker_;
     std::mutex background_mtx_;

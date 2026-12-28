@@ -35,7 +35,7 @@ Callers obtain a `CellAccessor` through `PinCells()`, `PinAllCells()`, or synchr
 
 Both `LOADED` and `CACHED` indicate loaded data. `CACHED` relates to DList management, not the absence of readers. Evictability also depends on the pin count; the state name alone does not establish access protection.
 
-A Translator can request additional cells through `bonus_cells_to_be_loaded()`. Reservation with bonus cells first uses a zero timeout; if admission fails, the request falls back to essential cells and re-estimates the batch. Bonus sets from different loads can overlap. Ordinary request coalescing does not imply that all sources of loading are always deduplicated.
+A Translator can request additional cells through `bonus_cells_to_be_loaded()`. Reservation with bonus cells first uses a zero timeout; if admission fails, the request falls back to essential cells and re-estimates the batch. Bonus sets from different loads can overlap. If a bonus cell satisfies an in-flight request, the publisher completes the shared promise after unlocking the node. A later failure of the original load cannot undo that success. Ordinary request coalescing does not imply that all sources of loading are always deduplicated.
 
 The optional admission timeout on `PinCells()` applies to new loads claimed by
 that call. Omission uses the slot default; zero rejects unavailable resources
@@ -96,7 +96,10 @@ cell destructor. Adding the virtual release hook changes the ListNode vtable,
 so consumers must rebuild against the matching library and headers. After a
 refusal, DList can revisit skipped candidates in list order using the actual
 amount reclaimed. Partial reclamation wakes queued requests even if the
-reservation or limit decrease fails. A failed limit decrease preserves the old limit.
+reservation or limit decrease fails. A limit decrease makes one eviction attempt,
+including the search for replacement candidates. If actual usage still exceeds
+the proposed limit, the old limit remains in effect. Eviction events count only
+batches that reclaim resources and use the storage type actually reclaimed.
 
 DList selects candidates in shared-list order, but recency follows an unpin/touch-window policy rather than moving nodes on every read. Do not infer strict per-access LRU ordering. Pinned nodes cannot be evicted. Batch eviction affects other Slots sharing the domain, so time under the shared lock matters as well as throughput.
 
@@ -104,7 +107,7 @@ Completing a Folly promise/future can run continuations inline. Notifications an
 
 Asynchronous API contracts also matter:
 
-- `PinCells()` returns a ready future when it can pin every requested cell immediately. On a miss, it retains the Slot and resolved IDs in a deferred operation. Loading starts when the future is driven. Dropping an unconsumed ready future releases its pins. A borrowed `OpContext` must outlive completion.
+- `PinCells()` returns a ready future when a warmed, non-evictable Slot can skip pinning. Otherwise it retains the Slot and resolved IDs and defers pinning and loading until the future is driven. This lets an earlier request evict cells needed by a later, unconsumed future. A borrowed `OpContext` must outlive completion.
 - The default `get_cells_async()` calls synchronous `get_cells()`; it does not automatically offload blocking I/O. Overrides must await/offload appropriately and drain issued work before returning or throwing.
 - `Pin*Direct()` and synchronous creation block. Do not occupy an executor needed by the load itself, which can exhaust the workers required for progress.
 - Call Warmup once before ordinary pinning. Background warmup uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution.

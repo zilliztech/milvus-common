@@ -42,8 +42,7 @@ struct Meta {
     CellIdMappingMode cell_id_mapping_mode;
     CellDataType cell_data_type;
     CacheWarmupPolicy cache_warmup_policy;
-    // Whether the translator supports strategy based eviction.
-    // Does not affect manual eviction.
+    // Automatic and manual eviction both require translator support and eviction enabled on the manager.
     bool support_eviction;
     // Shared-overhead configuration for this translator. Private overhead is never capped.
     // Each configured resource dimension is capped across CacheSlots sharing its group.
