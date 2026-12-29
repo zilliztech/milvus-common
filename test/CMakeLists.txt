@@ -19,6 +19,7 @@ set(ALL_TEST_FILES
     OpContextTest.cpp
     test_cachinglayer/test_async_load_executor.cpp
     test_cachinglayer/test_local_file_io_pool.cpp
+    test_cachinglayer/test_write_rate_limiter.cpp
     TracerTest.cpp
     StreamTest.cpp
     PtrHashTest.cpp
