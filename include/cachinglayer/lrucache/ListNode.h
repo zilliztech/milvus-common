@@ -127,6 +127,7 @@ class ListNode {
             std::unique_lock<std::shared_mutex> lock(mtx_);
             if (requesting_thread) {
                 if (state_ == State::LOADED || state_ == State::CACHED) {
+                    // Only the owner can transition from LOADING to LOADED, taking load_promise_ under this lock.
                     return;
                 }
                 if (state_ != State::LOADING) {
