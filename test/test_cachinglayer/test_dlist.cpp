@@ -473,6 +473,31 @@ TEST(DListInlineCompletionTest, CancellationNotifiesBeforeRequestLeavesQueue) {
     EXPECT_EQ(DLF::get_loading_memory(*dlist), ResourceUsage{});
 }
 
+TEST(DListInlineCompletionTest, BonusLeavesClaimToOwner) {
+    struct Node : MockListNode {
+        using ListNode::mark_loaded;
+        using ListNode::set_error;
+        using MockListNode::MockListNode;
+    };
+    auto dlist = std::make_shared<DList>(true, ResourceUsage{100, 0}, ResourceUsage{80, 0}, ResourceUsage{90, 0},
+                                         EvictionConfig{});
+    ::testing::NiceMock<Node> node(dlist.get());
+    auto claim = [&] {
+        return std::get<folly::SemiFuture<ListNode::NodePin>>(node.pin().second)
+            .via(&folly::InlineExecutor::instance());
+    };
+    auto owner = claim();
+    auto waiter = claim();
+    node.mark_loaded([] { ADD_FAILURE() << "bonus replaced a claimed load"; }, false);
+    EXPECT_FALSE(owner.isReady());
+    EXPECT_FALSE(waiter.isReady());
+    node.set_error(folly::make_exception_wrapper<std::runtime_error>("estimate failed"));
+    ASSERT_TRUE(owner.isReady());
+    ASSERT_TRUE(waiter.isReady());
+    EXPECT_THROW(std::move(owner).get(), std::runtime_error);
+    EXPECT_THROW(std::move(waiter).get(), std::runtime_error);
+}
+
 TEST(DListInlineCompletionTest, BonusPublicationNotifiesAfterNodeUnlock) {
     class BonusNode : public MockListNode {
      public:
@@ -1273,6 +1298,27 @@ TEST_F(DListTest, ReserveResourceEvictPinnedSkipped) {
     EXPECT_EQ(get_used_memory(), usage_pinned);
     EXPECT_EQ(get_loading_memory(), reserve_size);
     DLF::verify_list(dlist.get(), {node_pinned});
+}
+
+TEST(DListBackgroundSchedulingTest, RetriesAfterReadLockContention) {
+    const ResourceUsage capacity{100, 0};
+    auto dlist = std::make_shared<DList>(true, capacity, capacity, capacity, EvictionConfig{0, false, 20});
+    ::testing::NiceMock<MockListNode> node(dlist.get());
+    node.test_set_loaded_size(capacity);
+    node.test_set_state(ListNode::State::CACHED);
+    dlist->ChargeLoadedResource(capacity);
+    dlist->touchItem(&node, true, capacity);
+
+    // Like IsCached(), this reader drops the lock without notifying DList.
+    std::shared_lock reader(node.test_get_mutex());
+    auto pending = std::async(std::launch::async, [&] {
+                       return dlist->ReserveLoadingResourceWithTimeout({1, 0}, std::chrono::seconds(2));
+                   }).get();
+    ASSERT_FALSE(pending.isReady());
+    reader.unlock();
+    ASSERT_TRUE(std::move(pending).get());
+    dlist->ReleaseLoadingResource({1, 0});
+    EXPECT_EQ(DLF::get_using_memory(*dlist), ResourceUsage{});
 }
 
 TEST_F(DListTest, ReserveResourceEvictLockedSkipped) {

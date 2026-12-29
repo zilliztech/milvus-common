@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <exception>
 #include <flat_hash_map/flat_hash_map.hpp>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -52,10 +53,28 @@ class CellAccessor;
  * Pin and warmup tasks retain the slot and own their ID arguments before starting.
  * The caller keeps the borrowed OpContext and DList alive until completion.
  * Returned accessors retain the slot and prevent eviction of their pinned cells.
+ * CellT may provide bool TryRelease() noexcept for fallible reclamation. False
+ * retains the cell and its charge; true permits destruction. The hook must be
+ * retryable after failure and make subsequent destruction safe after success.
+ * Final slot destruction still relies on CellT's destructor to clean up.
  */
 template <typename CellT>
 class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
  public:
+    static constexpr bool supports_fallible_release = true;
+
+    /** @brief Owned slot/cell storage plus Translator::metadata_bytes().
+     * Excludes payloads, allocator/control-block overhead, separately allocated slot
+     * metrics and in-flight load/pin state. Immutable after construction; no lock
+     * or resource reservation is needed. Overflow saturates.
+     */
+    uint64_t
+    MetadataBytes() const noexcept {
+        const auto slot_bytes = sizeof(CacheSlot) + uint64_t{cells_.size()} * sizeof(CacheCell) +
+                                uint64_t{cells_.capacity()} * sizeof(std::unique_ptr<CacheCell>);
+        return slot_bytes + std::min(translator_->metadata_bytes(), std::numeric_limits<uint64_t>::max() - slot_bytes);
+    }
+
     // TODO(tiered storage 1): the CellT should return its actual usage, once loaded. And we use this to report metrics.
     static_assert(std::is_same_v<ResourceUsage, decltype(std::declval<CellT>().CellByteSize())>,
                   "CellT must have a CellByteSize() method that returns a ResourceUsage "
@@ -159,16 +178,23 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     }
 
     /// Resolve IDs now; the future owns unique cell IDs, retains the slot and delivers failures.
-    /// Loading starts when the future is awaited or otherwise driven; ctx is borrowed until completion.
+    /// Defer pinning until consumption so a later future cannot prevent an earlier load from evicting its cells.
+    /// ctx is borrowed until completion.
+    /// timeout_override controls resource admission for loads claimed by this call only;
+    /// it does not time out I/O or change an existing shared load. Omitted uses the slot default.
     folly::SemiFuture<std::shared_ptr<CellAccessor<CellT>>>
-    PinCells(OpContext* ctx, const std::vector<uid_t>& uids) {
+    PinCells(OpContext* ctx, const std::vector<uid_t>& uids,
+             std::optional<std::chrono::milliseconds> timeout_override = std::nullopt) {
         if (skip_pin_.load(std::memory_order_acquire)) {
             return std::make_shared<CellAccessor<CellT>>(this->shared_from_this(),
                                                          std::vector<internal::ListNode::NodePin>());
         }
         return folly::makeSemiFutureWith([&] {
             RecordAccessEvent();
-            return PinCellsImpl(this->shared_from_this(), ctx, ResolveCellIds(uids), loading_timeout_).semi();
+            auto cids = ResolveCellIds(uids);
+            return PinCellsImpl(this->shared_from_this(), ctx, std::move(cids),
+                                timeout_override.value_or(loading_timeout_))
+                .semi();
         });
     }
 
@@ -193,8 +219,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 cid = cell_id_of(uid);
             }
         }
+        // A failed storage lookup must not leave an unfulfilled load claim.
+        const auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         auto [need_load, result] = cells_[cid]->pin();
-        auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         if (need_load) {
             monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_).Increment(cell_storage_bytes);
         } else {
@@ -239,14 +266,14 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                                                       timeout_override.value_or(loading_timeout_)));
     }
 
-    // Manually evicts the cell if it is LOADED and not pinned.
+    // Manually evicts a loaded, unpinned cell only when the slot is evictable.
     // Returns true if the eviction happened.
     bool
     ManualEvict(cid_t cid) {
         return cells_[cid]->manual_evict();
     }
 
-    // Manually evicts all cells that are LOADED and not pinned.
+    // Manually evicts loaded, unpinned cells only when the slot is evictable.
     // Returns true if eviction happened on any cell.
     bool
     ManualEvictAll() {
@@ -406,22 +433,23 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
     folly::coro::Task<std::shared_ptr<CellAccessor<CellT>>>
     PinInternal(OpContext* ctx, std::vector<cid_t> cids, std::chrono::milliseconds timeout) {
         std::vector<folly::SemiFuture<internal::ListNode::NodePin>> futures;
-        std::vector<internal::ListNode::NodePin> ready_pins;
+        std::vector<internal::ListNode::NodePin> all_pins;
         std::unordered_set<cid_t> need_load_cids;
         futures.reserve(cids.size());
-        ready_pins.reserve(cids.size());
+        all_pins.reserve(cids.size());
         need_load_cids.reserve(cids.size());
         for (const auto& cid : cids) {
-            if (cid >= static_cast<cid_t>(cells_.size())) {
+            if (cid < 0 || cid >= static_cast<cid_t>(cells_.size())) {
                 ThrowInfo(ErrorCode::OutOfRange, "cid {} out of range, slot has {} cells. key={}", cid, cells_.size(),
                           translator_->key());
             }
         }
 
+        double hit_bytes = 0;
         for (const auto& cid : cids) {
             auto [need_load, result] = cells_[cid]->pin();
             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
-                ready_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
+                all_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
             } else {
                 futures.push_back(std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result)));
             }
@@ -430,9 +458,12 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_)
                     .Increment(cells_[cid]->local_storage_bytes());
             } else {
-                monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_)
-                    .Increment(cells_[cid]->local_storage_bytes());
+                hit_bytes += cells_[cid]->local_storage_bytes();
             }
+        }
+
+        if (hit_bytes > 0) {
+            monitor::cache_cell_access_hit_bytes_total(cell_data_type_, storage_type_).Increment(hit_bytes);
         }
 
         if (!need_load_cids.empty()) {
@@ -445,14 +476,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 for (auto cid : need_load_cids) {
                     cells_[cid]->set_error(error);
                 }
+                // Other loads may need to evict cells pinned by this failed batch.
+                throw;
             }
-        }
-
-        std::vector<internal::ListNode::NodePin> all_pins;
-        all_pins.reserve(cids.size());
-
-        for (auto& pin : ready_pins) {
-            all_pins.push_back(std::move(pin));
         }
 
         std::exception_ptr first_error;
@@ -523,10 +549,13 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
         std::vector<cid_t> loading_cids(cids.begin(), cids.end());
 
-        auto run_load_internal = [&]() -> folly::coro::Task<void> {
+        auto check_cancelled = [ctx] {
             if (ctx && ctx->cancellation_token.isCancellationRequested()) {
                 ThrowInfo(ErrorCode::FollyCancel, "Operation cancelled, stop loading cache cells");
             }
+        };
+        auto run_load_internal = [&]() -> folly::coro::Task<void> {
+            check_cancelled();
             start = std::chrono::steady_clock::now();
             auto results = co_await translator_->get_cells_async(ctx, loading_cids);
             auto latency =
@@ -547,7 +576,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
         const auto essential_count = loading_cids.size();
         loading_cids.insert(loading_cids.end(), bonus_cids.begin(), bonus_cids.end());
+        check_cancelled();
         auto usage = translator_->estimated_loading_usage(loading_cids);
+        check_cancelled();
 
         // Zero-resource cells are charged by set_cell() after loading.
         if (!usage.resident.AnyGTZero() && !usage.private_overhead.AnyGTZero() && !usage.shared_overhead.AnyGTZero()) {
@@ -597,7 +628,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                 "essential loading resource");
             loading_cids.resize(essential_count);
             // Batch peaks need not be additive, so estimate the actual retry request.
+            check_cancelled();
             usage = translator_->estimated_loading_usage(loading_cids);
+            check_cancelled();
             reservation =
                 co_await dlist_->ReserveLoadingResourceWithTimeout(usage, loadingOverheadConfig(), timeout, ctx);
             actual_dlist_reserve = reservation.reserved;
@@ -674,11 +707,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             return cell_.get();
         }
 
-        // Be careful that even though only a single thread can request loading a cell,
-        // it is still possible that multiple threads call set_cell() concurrently.
-        // For example, 2 RunLoad() calls tries to download cell 4 and 6, and both decided
-        // to also download cell 5, if they finished at the same time, they will call set_cell()
-        // of cell 5 concurrently.
+        // Concurrent batches may return the same cell as a bonus.
         void
         set_cell(std::unique_ptr<CellT> cell, bool requesting_thread) {
             mark_loaded(
@@ -707,7 +736,6 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
                     monitor::cache_cell_loaded_count(slot_->cell_data_type_, slot_->storage_type_).Increment();
                 },
                 requesting_thread);
-            LOG_TRACE("[MCL] CacheSlot Cell loaded: key={}, size={}", key(), loaded_size_.ToString());
         }
 
         void
@@ -728,6 +756,16 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
 
      protected:
+        bool
+        try_release() noexcept override {
+            if constexpr (requires(CellT& cell) { cell.TryRelease(); }) {
+                static_assert(std::is_same_v<decltype(std::declval<CellT&>().TryRelease()), bool>);
+                static_assert(noexcept(std::declval<CellT&>().TryRelease()));
+                return !cell_ || cell_->TryRelease();
+            }
+            return true;
+        }
+
         void
         clear_data() {
             if (cell_) {

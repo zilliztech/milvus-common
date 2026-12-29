@@ -122,8 +122,8 @@ class DList : public std::enable_shared_from_this<DList> {
         }
     }
 
-    // If after evicting all unpinned items, the used_resources_ is still larger than new_limit, false will be returned
-    // and no eviction will be done.
+    // Returns false and preserves the limit if unpinned cells cannot reclaim enough.
+    // Successful reclamations remain effective even if another cell fails to release.
     // Will throw if new_limit is negative.
     bool
     UpdateMaxLimit(const ResourceUsage& new_limit);
@@ -181,11 +181,7 @@ class DList : public std::enable_shared_from_this<DList> {
     RefundLoadedResource(const ResourceUsage& size);
 
     // Caller must guarantee that the current thread holds the lock of list_node->mtx_.
-    // touchItem is used in 2 places:
-    // 1. when a loaded cell is pinned/unpinned, we need to touch it to refresh the LRU order.
-    //    we don't update used_resources_ here.
-    // 2. when a cell is loaded as a bonus, we need to touch it to insert into the LRU and update
-    //    used_resources_ to track the memory usage(usage of such cell is not counted during reservation).
+    // A final unpin or publication of an unpinned bonus adds its size to the evictable total.
     // force_touch is used to force a DList touch event, mainly for testing.
     //
     // If the item is really touched by DList, its last_touch_ time will be updated.
@@ -332,7 +328,8 @@ class DList : public std::enable_shared_from_this<DList> {
 
     // Try to evict some items so that the resources of evicted items are larger than expected_eviction.
     // If we cannot achieve the goal, but we can evict min_eviction, we will still perform eviction.
-    // If we cannot even evict min_eviction, nothing will be evicted and false will be returned.
+    // Returns zero if candidates cannot cover min_eviction. Reclamation failures
+    // can produce a smaller nonzero result; callers must recheck actual usage.
     // Must be called under the lock of list_mtx_.
     // Returns the logical amount of resources that are evicted. 0 means no eviction happened.
     ResourceUsage
@@ -404,7 +401,7 @@ class DList : public std::enable_shared_from_this<DList> {
     const bool eviction_enabled_;
     const EvictionConfig eviction_config_;
 
-    bool waiting_for_physical_memory_{false};  // Protected by list_mtx_.
+    bool periodic_retry_needed_{false};  // Protected by list_mtx_.
 
     std::thread background_worker_;
     std::mutex background_mtx_;

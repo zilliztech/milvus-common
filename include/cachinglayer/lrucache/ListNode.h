@@ -61,14 +61,8 @@ class ListNode {
     ListNode&
     operator=(ListNode&&) = delete;
 
-    // bool in return value: whether the caller needs to load this cell.
-    // - If the cell is already loaded, return false and a NodePin directly, the node is pinned upon return.
-    // - If the cell is in error state, return false and an immediately ready future with an exception.
-    // - If the cell is already being loaded by another thread, return false and a future that will be ready when the
-    //   cell is loaded. The node will not be pinned until the future is ready.
-    // - Otherwise, the cell is not loaded and not being loaded, return true and a future that will be ready when the
-    //   cell is loaded. The caller needs to load this cell and call mark_loaded() to set the cell as loaded.
-    //   The node will not be pinned until the future is ready.
+    // Pin immediately, even while waiting for a load. Only the first caller on an unloaded cell
+    // gets true and must complete the shared promise with mark_loaded() or set_error().
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
@@ -78,8 +72,8 @@ class ListNode {
     [[nodiscard]] bool
     is_loaded_or_cached() const;
 
-    // Manually evicts the cell if it is not pinned.
-    // Returns true if the cell ends up in a state other than LOADED.
+    // Manually evicts an evictable, loaded and unpinned cell.
+    // Returns true only when the payload is released.
     bool
     manual_evict();
 
@@ -109,6 +103,13 @@ class ListNode {
     enum class State { NOT_LOADED, LOADING, LOADED, CACHED };
 
  protected:
+    // Called with the node locked and unpinned. Failure retains the node and
+    // its resource charge; success is immediately followed by unload().
+    virtual bool
+    try_release() noexcept {
+        return true;
+    }
+
     // called by DList during eviction. must be called under the lock of mtx_.
     // Made virtual for mock testing.
     virtual void
@@ -125,55 +126,27 @@ class ListNode {
         {
             std::unique_lock<std::shared_mutex> lock(mtx_);
             if (requesting_thread) {
-                switch (state_) {
-                    case State::LOADING: {
-                        // no need to touch() here: node is pinned thus not eligible for eviction.
-                        // we can delay touch() to when unpin() is called.
-                        cb();
-                        state_ = State::LOADED;
-                        promise = std::move(load_promise_);
-                        break;
-                    }
-                    case State::LOADED:
-                    case State::CACHED: {
-                        // This state can only happen when this node is loaded/cached as a bonus.
-                        // touch() has been called by the bonus loading thread.
-                        promise = std::move(load_promise_);
-                        break;
-                    }
-                    default:
-                        ThrowInfo(ErrorCode::UnexpectedError,
-                                  "Programming error: "
-                                  "mark_loaded(requesting_thread=true) "
-                                  "called on a {} cell",
-                                  state_to_string(state_));
+                if (state_ == State::LOADED || state_ == State::CACHED) {
+                    // Only the owner can transition from LOADING to LOADED, taking load_promise_ under this lock.
+                    return;
                 }
-            } else {
-                switch (state_) {
-                    case State::NOT_LOADED: {
-                        // Even though this thread did not request loading this cell, translator still
-                        // decided to download it because the adjacent cells are requested.
-                        cb();
-                        state_ = State::LOADED;
-                        // memory of this cell is not reserved, touch() to track it.
-                        if (evictable_) {
-                            touch_to_dlist(true);
-                            made_evictable = true;
-                        }
-                        break;
-                    }
-                    case State::LOADING: {
-                        // another thread has explicitly requested loading this cell, we did it first
-                        // thus we set up the state first.
-                        cb();
-                        state_ = State::LOADED;
-                        // the node that marked LOADING has already reserved memory, do not double count.
-                        if (evictable_) {
-                            touch_to_dlist(false);
-                        }
-                    }
-                    default:;  // LOADED/CACHED: cell has been loaded by another thread, do nothing.
+                if (state_ != State::LOADING) {
+                    ThrowInfo(ErrorCode::UnexpectedError,
+                              "Programming error: mark_loaded(requesting_thread=true) called on a {} cell",
+                              state_to_string(state_));
                 }
+            } else if (state_ != State::NOT_LOADED) {
+                // A claimed cell is already pinned. Charging a bonus could block its owner's reservation forever.
+                return;
+            }
+
+            cb();
+            state_ = State::LOADED;
+            if (requesting_thread) {
+                promise = std::move(load_promise_);
+            } else if (evictable_ && pin_count_ == 0) {
+                touch_to_dlist();
+                made_evictable = true;
             }
         }
         if (made_evictable) {
@@ -213,7 +186,7 @@ class ListNode {
 
     // must be called under the lock of mtx_.
     void
-    touch_to_dlist(bool update_evictable_size);
+    touch_to_dlist();
 
     // May run inline continuations; must be called outside mtx_.
     void
