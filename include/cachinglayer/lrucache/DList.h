@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -378,14 +379,13 @@ class DList : public std::enable_shared_from_this<DList> {
                           std::vector<WaitingQueue::node_type>& deferred_requests,
                           std::optional<std::chrono::steady_clock::time_point>& blocked_deadline, bool promotions_only);
 
-    // Fail one queued request and schedule retries for requests behind it.
-    // Must be called with list_mtx_ held; completions must outlive the lock.
+    // Claim a timeout or cancellation under list_mtx_ and deliver it after unlocking.
     void
-    failWaitingRequest(uint64_t request_id, const char* reason, std::vector<WaitingRequestCompletion>& completions);
+    failWaitingRequest(uint64_t request_id, const char* reason);
 
     // Publish claimed results outside list_mtx_, including when a scope guard unwinds.
     static void
-    completeWaitingRequests(std::vector<WaitingRequestCompletion>& completions);
+    completeWaitingRequests(std::span<WaitingRequestCompletion> completions);
 
     // Clear all waiting requests (used in destructor)
     void

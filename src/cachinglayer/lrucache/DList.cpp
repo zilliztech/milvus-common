@@ -56,7 +56,7 @@ RequestLocalLoading(const LoadingResourceUsage& usage, const LoadingOverheadConf
 }  // namespace
 
 void
-DList::completeWaitingRequests(std::vector<WaitingRequestCompletion>& completions) {
+DList::completeWaitingRequests(std::span<WaitingRequestCompletion> completions) {
     for (auto& completion : completions) {
         // Drop subscriptions before an inline continuation can retry or promote.
         completion.retired->batch.reset();
@@ -1082,15 +1082,8 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
             }
             self->event_base_thread_->getEventBase()->runAfterDelay(
                 [weak_self, request_id]() {
-                    auto self = weak_self.lock();
-                    if (!self) {
-                        return;
-                    }
-                    std::vector<WaitingRequestCompletion> completions;
-                    auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                    {
-                        std::unique_lock<std::mutex> lock(self->list_mtx_);
-                        self->failWaitingRequest(request_id, "timed out", completions);
+                    if (auto self = weak_self.lock()) {
+                        self->failWaitingRequest(request_id, "timed out");
                     }
                 },
                 static_cast<uint32_t>(timeout.count()));
@@ -1107,15 +1100,8 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
                 return;
             }
             self->event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id]() {
-                auto self = weak_self.lock();
-                if (!self) {
-                    return;
-                }
-                std::vector<WaitingRequestCompletion> completions;
-                auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                {
-                    std::unique_lock<std::mutex> lock(self->list_mtx_);
-                    self->failWaitingRequest(request_id, "cancelled", completions);
+                if (auto self = weak_self.lock()) {
+                    self->failWaitingRequest(request_id, "cancelled");
                 }
             });
         });
@@ -1327,12 +1313,13 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
 }
 
 void
-DList::failWaitingRequest(uint64_t request_id, const char* reason, std::vector<WaitingRequestCompletion>& completions) {
+DList::failWaitingRequest(uint64_t request_id, const char* reason) {
+    WaitingRequestCompletion completion;
+    std::unique_lock lock(list_mtx_);
     auto it = waiting_requests_map_.find(request_id);
     if (it == waiting_requests_map_.end()) {
         return;
     }
-    auto& completion = completions.emplace_back();
     LOG_WARN("[MCL] Waiting request {} {}.", request_id, reason);
     auto& request = completion.retired;
     request = std::move(it->second);
@@ -1344,6 +1331,8 @@ DList::failWaitingRequest(uint64_t request_id, const char* reason, std::vector<W
     }
     completion.SetResult(*request, false);
     notifyWaitingRequests(RetryReason::Cleanup);
+    lock.unlock();
+    completeWaitingRequests({&completion, 1});
 }
 
 void
