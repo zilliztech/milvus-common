@@ -674,7 +674,7 @@ Full scan triggers include
 
 Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
-If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking.
+If enqueueing throws while posting timeout setup or registering a cancellation or promotion callback, the caller removes the request from the queue, request index and batch before unlocking. This rollback covers synchronous setup only. The EventBase thread installs the timer later with `runAfterDelay`. A failure at that stage can occur after the caller has received the future and does not trigger the enqueue rollback.
 
 Cancellation posts cleanup to the EventBase thread. The first path to remove the request ID under `list_mtx_` wins. A retry can reserve resources even after `requestCancellation()` returns if it claims the request before cancellation cleanup. Callers must consume the result and release any successful reservation even after requesting cancellation. A timeout callback also ignores an ID that has already been claimed.
 
