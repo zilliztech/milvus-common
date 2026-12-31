@@ -67,9 +67,9 @@ class ListNode {
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
 
-    // Share one unit across cells claimed together. An urgent join promotes the owner's resource waits.
+    // Borrow one unit across cells claimed together. Standalone pins pass nullptr and skip promotion.
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
-    pin(LoadingUnit& load);
+    pin(LoadingUnit* load);
 
     const ResourceUsage&
     loaded_size() const;
@@ -209,7 +209,7 @@ class ListNode {
     std::atomic<int> pin_count_{0};
 
     struct LoadingPromise {
-        explicit LoadingPromise(LoadingUnit& load) : promotion(load.Claim()) {
+        explicit LoadingPromise(LoadingUnit* load) : promotion(load ? load->Claim() : nullptr) {
         }
         folly::SharedPromise<folly::Unit> result;
         std::shared_ptr<LoadPromotion> promotion;

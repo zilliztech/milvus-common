@@ -114,12 +114,11 @@ ListNode::is_loaded_or_cached() const {
 
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin() {
-    LoadingUnit load(nullptr);
-    return pin(load);
+    return pin(nullptr);
 }
 
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
-ListNode::pin(LoadingUnit& load) {
+ListNode::pin(LoadingUnit* load) {
     // Promotion may resume a waiter inline. Never signal under the node lock.
     std::shared_ptr<LoadPromotion> promotion;
     auto promote = folly::makeGuard([&] {
@@ -141,7 +140,7 @@ ListNode::pin(LoadingUnit& load) {
             case State::LOADING: {
                 // Pin now to avoid taking the lock again in deferValue.
                 pin_count_.fetch_add(1);
-                if (load.urgent() && load_promise_->promotion && !load_promise_->promotion->urgent()) {
+                if (load && load->urgent() && load_promise_->promotion && !load_promise_->promotion->urgent()) {
                     promotion = load_promise_->promotion;
                 }
                 auto p = NodePin(this);

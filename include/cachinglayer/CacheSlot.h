@@ -223,7 +223,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         // A failed storage lookup must not leave an unfulfilled load claim.
         const auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
         internal::LoadingUnit load(ctx);
-        auto [need_load, result] = cells_[cid]->pin(load);
+        auto [need_load, result] = cells_[cid]->pin(&load);
         if (need_load) {
             monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_).Increment(cell_storage_bytes);
         } else {
@@ -450,7 +450,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         double hit_bytes = 0;
         internal::LoadingUnit load(ctx);
         for (const auto& cid : cids) {
-            auto [need_load, result] = cells_[cid]->pin(load);
+            auto [need_load, result] = cells_[cid]->pin(&load);
             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
                 all_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
             } else {
