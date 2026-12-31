@@ -25,7 +25,6 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <span>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -275,21 +274,9 @@ class DList : public std::enable_shared_from_this<DList> {
         std::atomic_flag ready;
     };
 
-    // Own a claimed result and any retired request until notification outside list_mtx_.
     struct WaitingRequestCompletion {
-        std::shared_ptr<WaitingRequest> retired;
-        folly::Promise<bool> bool_promise{folly::Promise<bool>::makeEmpty()};
-        folly::Promise<LoadingResourceReservationResult> resource_promise{
-            folly::Promise<LoadingResourceReservationResult>::makeEmpty()};
+        std::shared_ptr<WaitingRequest> request;
         LoadingResourceReservationResult result;
-
-        // Claim a result without running the waiting caller under list_mtx_.
-        void
-        SetResult(WaitingRequest& request, bool success, ResourceUsage actual = {}) noexcept {
-            result = {success, success ? actual : ResourceUsage{}};
-            bool_promise = std::move(request.bool_promise);
-            resource_promise = std::move(request.resource_promise);
-        }
     };
 
     struct LoadingResourceReservationAttempt {
@@ -385,7 +372,7 @@ class DList : public std::enable_shared_from_this<DList> {
 
     // Publish claimed results outside list_mtx_ because continuations can run inline.
     static void
-    completeWaitingRequests(std::span<WaitingRequestCompletion> completions);
+    completeWaitingRequest(std::shared_ptr<WaitingRequest> request, LoadingResourceReservationResult result);
 
     // Clear all waiting requests (used in destructor)
     void

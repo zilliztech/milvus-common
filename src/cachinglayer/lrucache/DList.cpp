@@ -56,16 +56,14 @@ RequestLocalLoading(const LoadingResourceUsage& usage, const LoadingOverheadConf
 }  // namespace
 
 void
-DList::completeWaitingRequests(std::span<WaitingRequestCompletion> completions) {
-    for (auto& completion : completions) {
-        // Drop subscriptions before an inline continuation can retry or promote.
-        completion.retired->batch.reset();
-        completion.retired.reset();
-        if (completion.resource_promise.valid()) {
-            completion.resource_promise.setValue(completion.result);
-        } else if (completion.bool_promise.valid()) {
-            completion.bool_promise.setValue(completion.result.success);
-        }
+DList::completeWaitingRequest(std::shared_ptr<WaitingRequest> request, LoadingResourceReservationResult result) {
+    // Drop subscriptions before an inline continuation can retry or promote.
+    request->batch.reset();
+    request->cancel_cb.reset();
+    if (request->use_resource_promise) {
+        request->resource_promise.setValue(result);
+    } else {
+        request->bool_promise.setValue(result.success);
     }
 }
 
@@ -573,7 +571,11 @@ DList::backgroundLoop() {
         // that here on the worker itself would make it wait for its own exit.
         if (!completions.empty()) {
             event_base_thread_->getEventBase()->runInEventBaseThread(
-                [completions = std::exchange(completions, {})]() mutable { completeWaitingRequests(completions); });
+                [completions = std::exchange(completions, {})]() mutable {
+                    for (auto& [request, result] : completions) {
+                        completeWaitingRequest(std::move(request), result);
+                    }
+                });
         }
         bool more_batches = scanning || restoring;
         TEST_SYNC_POINT_CALLBACK("DList::WaitingBatchComplete", &more_batches);
@@ -1155,7 +1157,9 @@ DList::promoteWaitingBatchLocked(WaitingBatch& batch) {
         return;
     }
     bool moved = false;
-    for (auto& request : batch.requests) {
+    while (!batch.requests.empty()) {
+        auto& request = batch.requests.front();
+        batch.requests.pop_front();
         // A detached request picks up its new rank on reinsertion.
         auto node = waiting_queue_.extract(waiting_requests_map_.at(request.request_id));
         request.urgent = true;
@@ -1166,7 +1170,6 @@ DList::promoteWaitingBatchLocked(WaitingBatch& batch) {
             deferred_urgent_ = true;
         }
     }
-    batch.requests.clear();
     waiting_batches_.erase(batch.promotion.get());
     if (moved) {
         notifyWaitingRequests(RetryReason::Promotion);
@@ -1220,17 +1223,14 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
                 return false;  // Restore first. The pending notification starts a full scan.
             }
         }
-        // Allocate completion storage before claiming a request or reserving its resources.
-        auto& completion = completions.emplace_back();
         const auto& request_ptr_ref = *queue.begin();
         // Cancellation removes queued entries under this same lock. Only
         // live requests can be selected and claimed here.
         auto retire = [&](bool success, ResourceUsage actual = {}) {
-            completion.retired = std::move(queue.extract(queue.begin()).value());
-            auto& request = *completion.retired;
-            waiting_requests_map_.erase(request.request_id);
-            unlinkWaitingRequest(request);
-            completion.SetResult(request, success, actual);
+            auto request = std::move(queue.extract(queue.begin()).value());
+            waiting_requests_map_.erase(request->request_id);
+            unlinkWaitingRequest(*request);
+            completions.push_back({std::move(request), {success, actual}});
             // The timeout callback can no longer find this blocker. Ordinary
             // waiters were excluded from the partial scan and need a retry.
             if (promotions_only && !success && !waiting_queue_.empty()) {
@@ -1306,7 +1306,6 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
             blocked_deadline = request->deadline;
             LOG_DEBUG("[MCL] Request {} of size {} cannot be satisfied, checking eligible peers.", request->request_id,
                       required_size.ToString());
-            completions.pop_back();
         }
     }
     return false;
@@ -1314,25 +1313,22 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
 
 void
 DList::failWaitingRequest(uint64_t request_id, const char* reason) {
-    WaitingRequestCompletion completion;
     std::unique_lock lock(list_mtx_);
     auto it = waiting_requests_map_.find(request_id);
     if (it == waiting_requests_map_.end()) {
         return;
     }
     LOG_WARN("[MCL] Waiting request {} {}.", request_id, reason);
-    auto& request = completion.retired;
-    request = std::move(it->second);
+    auto request = std::move(it->second);
     waiting_requests_map_.erase(it);
     unlinkWaitingRequest(*request);
     // A detached node is owned by the worker until the restoration pass.
     if (queueFor(*request).erase(request) == 0 && request->urgent) {
         promoted_queue_.erase(request);
     }
-    completion.SetResult(*request, false);
     notifyWaitingRequests(RetryReason::Cleanup);
     lock.unlock();
-    completeWaitingRequests({&completion, 1});
+    completeWaitingRequest(std::move(request), {});
 }
 
 void
@@ -1350,10 +1346,7 @@ DList::clearWaitingQueue() {
         reservation_notifications_needed_ = false;
     }
     for (auto& [id, request] : pending) {
-        WaitingRequestCompletion completion;
-        completion.SetResult(*request, false);
-        completion.retired = std::move(request);
-        completeWaitingRequests({&completion, 1});
+        completeWaitingRequest(std::move(request), {});
     }
 }
 

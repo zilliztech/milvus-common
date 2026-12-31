@@ -635,7 +635,9 @@ LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
             auto& urgent = pending_[static_cast<size_t>(LoadSchedulingPriority::Urgent)];
             auto& selected = pending_[static_cast<size_t>(next_priority_)];
             // Move all ties in submission order before any of them can take capacity.
-            for (auto& waiter : batch.waiters_) {
+            while (!batch.waiters_.empty()) {
+                auto& waiter = batch.waiters_.front();
+                batch.waiters_.pop_front();
                 if (!transferred_head_ && remaining_ && waiter.queue == &selected &&
                     waiter.queue_position == selected.begin()) {
                     transferred_head_ = &waiter;
@@ -648,7 +650,6 @@ LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
                 waiter.queue = &urgent;
                 waiter.priority = LoadSchedulingPriority::Urgent;
             }
-            batch.waiters_.clear();
             resolution = TakeAdmittedLocked();
         }
     }
