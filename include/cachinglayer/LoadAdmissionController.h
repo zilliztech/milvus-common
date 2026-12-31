@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/container/IntrusiveList.h>
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -44,6 +46,10 @@ struct LoadAdmissionRequest {
 };
 
 class LoadAdmissionController;
+
+namespace internal {
+class LoadPromotion;
+}
 
 // Owns both resource reservations and returns them to the controller on
 // destruction. A moved-from or default-constructed lease owns no reservation.
@@ -82,6 +88,8 @@ class LoadAdmissionLease {
 // followed by unsequenced requests. Empty classes forfeit their remaining quota.
 // If the head cannot fit, its class keeps the turn. An earlier sequence in that
 // class can still use the turn, so individual requests may starve.
+// An urgent cache join promotes pending and subsequent admissions in the same
+// Folly load context, preserving sequence, wait start and cancellation.
 // Waiters reserve neither resource.
 // A weighted request above the total slot capacity waits for a capacity increase
 // or cancellation; callers must size requests to permit progress.
@@ -101,6 +109,8 @@ class LoadAdmissionController {
 
     // Asynchronously waits for a cancellable RAII reservation. A zero sequence
     // ID places the request after numbered loads in the same priority class.
+    // Either overload can resume a continuation inline on a promoting pin.
+    // Never block that thread waiting for a cell the pin still needs to load.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
     AcquireAsync(LoadAdmissionRequest request, LoadSchedulingPriority priority,
                  const folly::CancellationToken& cancellation_token = {}, uint64_t sequence_id = 0);
@@ -172,6 +182,7 @@ class LoadAdmissionController {
     UpdateMetrics() const;
 
  private:
+    friend class internal::LoadPromotion;
     using Clock = std::chrono::steady_clock;
     struct PendingAdmission;
     using PendingQueue = std::multimap<uint64_t, std::shared_ptr<PendingAdmission>>;
@@ -186,6 +197,9 @@ class LoadAdmissionController {
         LoadAdmissionRequest request;
         folly::coro::Promise<LoadAdmissionLease> promise;
         std::unique_ptr<folly::CancellationCallback> cancellation_callback;
+        // The scheduling queue owns the waiter. Unlink under mu_ on every removal.
+        std::shared_ptr<internal::LoadPromotion> batch;
+        folly::IntrusiveListHook batch_hook;
         State state{State::Pending};
         bool is_blocking_waiter{false};
         // The terminal-state winner posts once, even if wait has not started.
@@ -193,7 +207,7 @@ class LoadAdmissionController {
         // Queue membership and this iterator are protected by mu_.
         PendingQueue* queue{nullptr};
         PendingQueue::iterator queue_position{};
-        // Initialized only on enqueue, then immutable until resolution.
+        // Keep the original enqueue time across priority changes.
         Clock::time_point queued_at{};
         LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     };
@@ -233,9 +247,10 @@ class LoadAdmissionController {
     bool
     ResetRoundIfIdleLocked();
 
-    // Transfers the single node prepared outside mu_ into its priority queue.
+    // Recheck promotion, cancellation and capacity before queueing a prepared request.
     void
-    EnqueuePendingLocked(PendingQueue& prepared, LoadSchedulingPriority priority);
+    SubmitPending(PendingQueue& prepared, LoadSchedulingPriority priority,
+                  const std::shared_ptr<internal::LoadPromotion>& batch);
 
     // Accounts for resources after the caller has checked joint capacity.
     void
@@ -260,6 +275,12 @@ class LoadAdmissionController {
     static void
     ObserveQueueWait(const PendingAdmission& pending, Clock::time_point finished_at);
 
+    void
+    PromotePending(internal::LoadPromotion& batch);
+
+    void
+    ConsumeTurnLocked();
+
     // Cancels a pending waiter and then admits any newly unblocked work.
     void
     CancelPending(std::shared_ptr<PendingAdmission> pending);
@@ -282,6 +303,8 @@ class LoadAdmissionController {
     std::array<size_t, 3> weights_ = kDefaultWeights;
     LoadSchedulingPriority next_priority_{LoadSchedulingPriority::High};
     size_t remaining_{weights_.front()};
+    // Donate only the selected head's current turn, charged to its original class.
+    PendingAdmission* transferred_head_{nullptr};
 };
 
 }  // namespace milvus::cachinglayer

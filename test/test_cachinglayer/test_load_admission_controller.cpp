@@ -34,6 +34,7 @@
 #include "cachinglayer/LoadAdmissionController.h"
 #include "cachinglayer/LoadOverheadController.h"
 #include "cachinglayer/LoadScheduling.h"
+#include "cachinglayer/LoadingUnit.h"
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/lrucache/DList.h"
 #include "common/OpContext.h"
@@ -1190,6 +1191,108 @@ TEST_F(LoadAdmissionControllerAsyncTest, OversizedRequestRunsExclusively) {
     ASSERT_TRUE(waiting.isReady());
     auto waiting_lease = folly::coro::blockingWait(std::move(waiting));
     waiting_lease.Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, PromotionKeepsBatchFifoBehindExistingUrgentTies) {
+    budget_.SetCapacitySlots(1);
+    for (uint64_t sequence : {10, 0}) {
+        auto held = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+        auto urgent = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent, {}, sequence);
+        auto unsequenced = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent);
+        internal::LoadingUnit load(nullptr);
+        auto promotion = load.Claim();
+        auto binding = load.Bind();
+        auto first = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
+        auto second = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
+        auto last = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low);
+        promotion->Promote();
+        held.Release();
+        ASSERT_TRUE(urgent.isReady());
+        folly::coro::blockingWait(std::move(urgent)).Release();
+        if (sequence == 0) {
+            ASSERT_TRUE(unsequenced.isReady());
+            folly::coro::blockingWait(std::move(unsequenced)).Release();
+        }
+        ASSERT_TRUE(first.isReady());
+        EXPECT_FALSE(second.isReady());
+        folly::coro::blockingWait(std::move(first)).Release();
+        ASSERT_TRUE(second.isReady());
+        folly::coro::blockingWait(std::move(second)).Release();
+        if (sequence != 0) {
+            ASSERT_TRUE(unsequenced.isReady());
+            folly::coro::blockingWait(std::move(unsequenced)).Release();
+        }
+        ASSERT_TRUE(last.isReady());
+        folly::coro::blockingWait(std::move(last)).Release();
+    }
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, PromotionPreservesBlockedHeadTurn) {
+    budget_.SetCapacityBytes(10);
+    auto held = folly::coro::blockingWait(budget_.AcquireAsync({5, 0}, LoadSchedulingPriority::High));
+    auto extra = folly::coro::blockingWait(budget_.AcquireAsync({2, 0}, LoadSchedulingPriority::High));
+    internal::LoadingUnit load(nullptr);
+    auto promotion = load.Claim();
+    auto first = [&] {
+        auto binding = load.Bind();
+        return budget_.AcquireAsync({5, 0}, LoadSchedulingPriority::Low);
+    }();
+    auto next = budget_.AcquireAsync({10, 0}, LoadSchedulingPriority::Low);
+    budget_.NotifyCapacityUpdated();  // Select Low with only three bytes free.
+    promotion->Promote();
+    extra.Release();
+    EXPECT_TRUE(first.isReady());
+    EXPECT_FALSE(next.isReady());
+    held.Release();
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, CancellingTransferredHeadKeepsOriginalTurn) {
+    budget_.SetCapacitySlots(1);
+    auto held = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+    folly::CancellationSource cancel;
+    internal::LoadingUnit load(nullptr);
+    auto promotion = load.Claim();
+    auto first = [&] {
+        auto binding = load.Bind();
+        return budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, cancel.getToken());
+    }();
+    auto next = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low);
+    budget_.NotifyCapacityUpdated();
+    promotion->Promote();
+    auto urgent = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent);
+    cancel.requestCancellation();
+    EXPECT_THROW(folly::coro::blockingWait(std::move(first)), folly::OperationCancelled);
+    held.Release();
+    ASSERT_TRUE(next.isReady());
+    EXPECT_FALSE(urgent.isReady());
+    folly::coro::blockingWait(std::move(next)).Release();
+    EXPECT_TRUE(urgent.isReady());
+}
+
+TEST_F(LoadAdmissionControllerAsyncTest, BlockingAdmissionMovesOnceOnRepeatedPromotion) {
+    budget_.SetCapacitySlots(1);
+    auto held = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+    internal::LoadingUnit load(nullptr);
+    auto promotion = load.Claim();
+    auto worker = std::async(std::launch::async, [&] {
+        auto binding = load.Bind();
+        return budget_.AcquireUntil({0, 1}, LoadSchedulingPriority::Low, {});
+    });
+    const auto pending = [](const char* label) {
+        return FindAdmissionSample(ScrapeAdmissionMetrics(), "pending_requests", {label});
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pending("priority=\"low\"") != 1 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(pending("priority=\"low\""), 1);
+    promotion->Promote();
+    promotion->Promote();
+    EXPECT_EQ(pending("priority=\"urgent\""), 1);
+    EXPECT_EQ(pending("priority=\"low\""), 0);
+    held.Release();
+    ASSERT_TRUE(worker.get());
+    budget_.Release({0, 1});
 }
 
 TEST_F(LoadAdmissionControllerAsyncTest, LegacyTryAcquireCannotBypassGrantedAsyncWaiter) {

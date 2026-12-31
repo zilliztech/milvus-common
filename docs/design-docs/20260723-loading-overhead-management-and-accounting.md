@@ -633,10 +633,12 @@ private overhead
 shared overhead
 copied LoadingOverheadConfig
 last computed scaled requirement
-deadline and cancellation state
+deadline, urgency, promotion subscription and cancellation state
 ```
 
 The failed initial attempt has already rolled back Group state. On every retry, DList recomputes the Group transition using the latest policy, active demand, binding set, and booked amount.
+
+An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. Both request-local and Group-aware reservations observe the batch, including reservations made without an explicit operation context. DList orders urgent and ordinary waiters separately. Within each priority, earlier deadlines come first, followed by smaller estimated size and then request ID. Each DList subscribes once per waiting batch before the first reservation becomes visible to the worker. If notification runs inline during subscription, it sets a flag and the registering thread completes the move under the existing lock. Under `list_mtx_`, a promotion transfers all of the batch’s pending reservations before waking the worker. Reservations queued while the notification is in flight join the same group. Promotion preserves deadlines and reserves no resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
 
 ### 9.1 Requirement Changes
 
@@ -648,15 +650,19 @@ During processing:
 - a permanently impossible request whose policy-independent minimum exceeds DList capacity fails immediately;
 - aggregate-demand overflow discovered during retry fails only that waiter and does not unwind the outer DList transition;
 - a capacity-blocked request is reinserted with its refreshed requirement;
-- peers with exactly the same deadline are also examined so a blocked stale or newly larger top request cannot hide another request that already fits.
+- DList tries urgent requests first. After a failed capacity check it can still try requests with the same or an earlier deadline, including ordinary requests that would have been eligible before promotion.
 
-The size key is best-effort for Group-aware waiters. If a stale heap top still fits under current Group state, DList admits it without first refreshing and rebuilding all equal-deadline peers. Strict current-size ordering is intentionally not guaranteed because every admission can change shared Group state and require another O(N) refresh.
+The size key is best-effort for Group-aware waiters. If a stale queue head still fits under current Group state, DList admits it without first refreshing and rebuilding all equal-deadline peers. Strict current-size ordering is intentionally not guaranteed because every admission can change shared Group state and require another O(N) refresh.
 
-Finite waiters retain the exact `steady_clock::now() + timeout` deadline. They are scanned together only when those deadlines are exactly equal. Indefinite waiters use `time_point::max()`, so they share one equal-deadline scan set. Scanning that set is an intentional correctness trade-off that prevents a blocked stale top waiter from hiding another indefinite waiter that already fits.
+Finite waiters retain the exact `steady_clock::now() + timeout` deadline. Indefinite waiters use `time_point::max()`. Scanning equal-deadline peers prevents a blocked stale head from hiding another waiter that fits. A failure at an earlier deadline tightens the deadline bound for the rest of that scan.
 
 ### 9.2 Reprocessing Triggers
 
-Waiters are reprocessed after events that can change either available capacity or a policy-derived requirement, including:
+A promotion alone only retries newly urgent entries. DList transfers their existing tree nodes to a separate ordered set. Before each retry batch the worker checks the current urgent head. A newly queued urgent request can tighten the deadline bound even without a capacity change. On failure, the worker restores the entry to the regular urgent set. A promotion during a detached retry takes effect on reinsertion. At each batch boundary, a pending capacity change interrupts a promotion-only scan. The worker first restores detached entries. During a full scan, it considers both urgent sets together in deadline, size and request ID order before ordinary waiters. Before trying ordinary waiters in each batch, the worker checks for a capacity notification if any urgent entries were detached. A pending notification causes the worker to restore those entries and restart the full scan.
+
+The worker coalesces notifications by reason. A capacity change takes precedence over cleanup, and cleanup takes precedence over promotion. Removing a blocker by timeout, cancellation or a failed promotion retry schedules a full scan for remaining waiters. Cleanup alone cannot make a detached request fit, so it leaves the current scan free to reach eligible ordinary waiters.
+
+Full scan triggers include
 
 - Group policy replacement;
 - Group unbind that lowers the cached maximum runtime-unit bound;
@@ -668,7 +674,11 @@ Waiters are reprocessed after events that can change either available capacity o
 
 Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
-Retired waiter objects are destroyed after releasing `list_mtx_` so cancellation callbacks cannot deadlock during destruction.
+If enqueueing throws while posting timeout setup or registering a cancellation or promotion callback, the caller removes the request from the queue, request index and batch before unlocking. This rollback covers synchronous setup only. The EventBase thread installs the timer later with `runAfterDelay`. A failure at that stage can occur after the caller has received the future and does not trigger the enqueue rollback.
+
+Cancellation posts cleanup to the EventBase thread. The first path to remove the request ID under `list_mtx_` wins. A retry can reserve resources even after `requestCancellation()` returns if it claims the request before cancellation cleanup. Callers must consume the result and release any successful reservation even after requesting cancellation. A timeout callback also ignores an ID that has already been claimed.
+
+The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head. At shutdown the request index owns all live waiters, including detached entries. After the worker stops, DList uses that index to fail them without rebuilding their scheduling order.
 
 ---
 
@@ -735,11 +745,15 @@ Callers with a configured fallback priority or a separate cancellation token can
 
 Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Assign enum values to the optional runtime priority. The four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
 
+During a CacheSlot load, both explicit and context-based admission inherit an initially Urgent batch priority. For other batches, the controller checks the promotion signal under its lock. The controller links each batch’s pending blocking and asynchronous admissions in enqueue order. It moves them to Urgent together under the controller lock, then rechecks admission. Requests retain their original sequence IDs and wait start times. Equal-sequence requests retain their relative order behind existing Urgent ties. The controller notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
+
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
 When admission or cancellation empties the last queue, the next round starts with the full Urgent quota. Requests admitted while all queues are empty leave that quota intact.
 
 If the head of the selected queue cannot fit, the queue keeps its turn without spending quota. Other priorities wait even if their requests would fit. A request with an earlier sequence in the same queue can still use available capacity and consume the turn.
+
+If promotion moves the selected head, the Urgent queue inherits that one turn, subject to its usual sequence order. The next admission consumes one unit of the original class’s remaining quota. Cancellation of the transferred head before admission returns the unused turn to its original class. A weights reset starts a new round and clears any transfer.
 
 For example, with weights `1:1:1` and 5 bytes free, a High request for 8 bytes (sequence 20) blocks a Low request for 1 byte. If a High request for 1 byte (sequence 10) arrives, it takes the High turn. The controller can then admit the Low request while sequence 20 is still waiting.
 
@@ -865,7 +879,7 @@ Policy replacement intentionally does not maintain `Q == T` at every instant. Th
 - policy updates reprocess waiters;
 - policy-dependent requirements above capacity remain queued when their policy-independent minimum can fit;
 - lowering a Group bound during Unbind wakes waiters;
-- growing waiter requirements are reheaped;
+- growing waiter requirements are reordered;
 - shrinking non-top indefinite waiters with the same deadline are reconsidered;
 - aggregate overflow during retry fails one waiter without losing deferred peers;
 - binding changes serialize with admission transactions;

@@ -15,6 +15,7 @@ find_package(Threads REQUIRED)
 set(CACHINGLAYER_TEST_FILES
     ../init_gtest.cpp
     test_dlist.cpp
+    test_load_promotion.cpp
     test_cache_slot.cpp
     test_tiered_storage_config.cpp
     test_loading_overhead_policy.cpp

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <folly/CancellationToken.h>
+#include <folly/container/IntrusiveList.h>
 #include <folly/futures/Future.h>
 #include <folly/futures/SharedPromise.h>
 #include <folly/io/async/EventBase.h>
@@ -23,7 +24,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
-#include <queue>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -146,7 +148,7 @@ class DList : public std::enable_shared_from_this<DList> {
     //   waiting queue (best-effort mode, used for warmup scenarios).
     // When timeout < 0, the request will wait indefinitely (no timeout).
     //   Note: negative timeout requests use time_point::max() as their deadline,
-    //   which means they sort after all finite-deadline requests in the waiting queue.
+    //   so finite deadlines come first within each priority.
     // Consume reservation futures with blockingWait or a queued executor; inline
     // continuations that recursively reserve/release resources are not supported.
     folly::SemiFuture<bool>
@@ -207,6 +209,8 @@ class DList : public std::enable_shared_from_this<DList> {
     friend class DListTestFriend;
     friend class ListNode;
 
+    struct WaitingBatch;
+
     // Waiting request for timeout-based memory reservation
     struct WaitingRequest {
         ResourceUsage required_size;  // initial policy-derived scaled requirement used for queue ordering
@@ -219,6 +223,16 @@ class DList : public std::enable_shared_from_this<DList> {
         bool use_resource_promise{false};
         uint64_t request_id;
         std::optional<folly::CancellationCallback> cancel_cb{std::nullopt};
+        std::shared_ptr<WaitingBatch> batch;
+        folly::IntrusiveListHook batch_hook;
+        bool urgent{false};
+
+        auto
+        order() const {
+            auto size = static_cast<uint64_t>(std::max(required_size.memory_bytes, int64_t{0})) +
+                        static_cast<uint64_t>(std::max(required_size.file_bytes, int64_t{0}));
+            return std::tuple{deadline, size, request_id};
+        }
 
         // Request-local constructor.
         WaitingRequest(ResourceUsage size, std::chrono::steady_clock::time_point dl, folly::Promise<bool> p,
@@ -250,21 +264,19 @@ class DList : public std::enable_shared_from_this<DList> {
         }
     };
 
-    // Own a claimed result and any retired request until notification outside list_mtx_.
-    struct WaitingRequestCompletion {
-        std::unique_ptr<WaitingRequest> retired;
-        folly::Promise<bool> bool_promise{folly::Promise<bool>::makeEmpty()};
-        folly::Promise<LoadingResourceReservationResult> resource_promise{
-            folly::Promise<LoadingResourceReservationResult>::makeEmpty()};
-        LoadingResourceReservationResult result;
+    // One subscription per batch per DList. Waiters retain it through retirement
+    // so unregistering a callback never waits under list_mtx_.
+    struct WaitingBatch {
+        std::shared_ptr<LoadPromotion> promotion;
+        folly::IntrusiveList<WaitingRequest, &WaitingRequest::batch_hook> requests;
+        std::optional<folly::CancellationCallback> callback;
+        // The second of registration and notification performs the promotion.
+        std::atomic_flag ready;
+    };
 
-        // Claim a result without running the waiting caller under list_mtx_.
-        void
-        SetResult(WaitingRequest& request, bool success, ResourceUsage actual = {}) noexcept {
-            result = {success, success ? actual : ResourceUsage{}};
-            bool_promise = std::move(request.bool_promise);
-            resource_promise = std::move(request.resource_promise);
-        }
+    struct WaitingRequestCompletion {
+        std::shared_ptr<WaitingRequest> request;
+        LoadingResourceReservationResult result;
     };
 
     struct LoadingResourceReservationAttempt {
@@ -277,22 +289,24 @@ class DList : public std::enable_shared_from_this<DList> {
         ResourceUsage scaled_group_delta;
     };
 
-    // Comparator for priority queue (smaller size and earlier deadline have higher priority)
     struct WaitingRequestComparator {
         bool
-        operator()(const std::unique_ptr<WaitingRequest>& a, const std::unique_ptr<WaitingRequest>& b) {
-            // First priority: deadline (earlier deadline has higher priority)
-            if (a->deadline != b->deadline) {
-                return a->deadline > b->deadline;
-            }
-            // Second priority: resource size (smaller size has higher priority)
-            const auto total_a = static_cast<uint64_t>(std::max(a->required_size.memory_bytes, int64_t{0})) +
-                                 static_cast<uint64_t>(std::max(a->required_size.file_bytes, int64_t{0}));
-            const auto total_b = static_cast<uint64_t>(std::max(b->required_size.memory_bytes, int64_t{0})) +
-                                 static_cast<uint64_t>(std::max(b->required_size.file_bytes, int64_t{0}));
-            return total_a > total_b;
+        operator()(const std::shared_ptr<WaitingRequest>& a, const std::shared_ptr<WaitingRequest>& b) const {
+            return a->order() < b->order();
         }
     };
+    using WaitingQueue = std::set<std::shared_ptr<WaitingRequest>, WaitingRequestComparator>;
+
+    // Caller holds list_mtx_ through registration and publication.
+    void
+    enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
+                          OpContext* ctx);
+
+    void
+    promoteWaitingBatchLocked(WaitingBatch& batch);
+
+    void
+    unlinkWaitingRequest(WaitingRequest& request);
 
     // reserveResource without taking lock, must be called with lock held.
     bool
@@ -336,26 +350,29 @@ class DList : public std::enable_shared_from_this<DList> {
     tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min_eviction,
              const bool evict_expired_items = false);
 
+    // A stronger reason subsumes weaker ones. Only capacity changes can
+    // make a previously attempted, detached reservation fit.
+    enum class RetryReason { None, Promotion, Cleanup, Capacity };
+
     // Coalesce retry notifications without taking list_mtx_; safe while holding it or node locks.
     void
-    notifyWaitingRequests();
+    notifyWaitingRequests(RetryReason reason = RetryReason::Capacity);
 
     // Process at most one batch under list_mtx_. Deferred peers stay owned by the background
-    // loop across batches so a blocked heap prefix cannot starve later equal-deadline requests.
+    // loop across batches so a blocked queue prefix cannot starve later equal-deadline requests.
     // Returns true when another batch remains in this scan.
     bool
     handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
-                          std::vector<std::unique_ptr<WaitingRequest>>& deferred_requests,
-                          std::optional<std::chrono::steady_clock::time_point>& blocked_deadline);
+                          std::vector<WaitingQueue::node_type>& deferred_requests,
+                          std::optional<std::chrono::steady_clock::time_point>& blocked_deadline, bool promotions_only);
 
-    // Fail one queued request and schedule retries for requests behind it.
-    // Must be called with list_mtx_ held; completions must outlive the lock.
+    // Claim a timeout or cancellation under list_mtx_ and deliver it after unlocking.
     void
-    failWaitingRequest(uint64_t request_id, const char* reason, std::vector<WaitingRequestCompletion>& completions);
+    failWaitingRequest(uint64_t request_id, const char* reason);
 
-    // Publish claimed results outside list_mtx_, including when a scope guard unwinds.
+    // Publish claimed results outside list_mtx_ because continuations can run inline.
     static void
-    completeWaitingRequests(std::vector<WaitingRequestCompletion>& completions);
+    completeWaitingRequest(std::shared_ptr<WaitingRequest> request, LoadingResourceReservationResult result);
 
     // Clear all waiting requests (used in destructor)
     void
@@ -401,24 +418,33 @@ class DList : public std::enable_shared_from_this<DList> {
     const bool eviction_enabled_;
     const EvictionConfig eviction_config_;
 
+    bool deferred_urgent_{false};        // Protected by list_mtx_, reset after restoration.
     bool periodic_retry_needed_{false};  // Protected by list_mtx_.
 
     std::thread background_worker_;
     std::mutex background_mtx_;
     std::condition_variable background_cv_;
     bool stop_background_worker_{false};
-    bool waiting_requests_pending_{false};  // Protected by background_mtx_.
+    RetryReason pending_retry_{RetryReason::None};  // Protected by background_mtx_.
 
     // Waiting queue for timeout-based memory reservation
-    std::priority_queue<std::unique_ptr<WaitingRequest>, std::vector<std::unique_ptr<WaitingRequest>>,
-                        WaitingRequestComparator>
-        waiting_queue_;
+    WaitingQueue waiting_queue_;
+    WaitingQueue urgent_queue_;
+    // Subset of urgent waiters awaiting their first retry after promotion.
+    // Each request belongs to just one set, so transferring nodes never allocates.
+    WaitingQueue promoted_queue_;
+
+    WaitingQueue&
+    queueFor(const WaitingRequest& request) {
+        return request.urgent ? urgent_queue_ : waiting_queue_;
+    }
     // Set under list_mtx_ before checking resources, and kept set while requests remain queued.
     // Sequential consistency pairs the notification check with resource publication and reservation reads.
     std::atomic<bool> reservation_notifications_needed_{false};
 
     // Quick lookup map for waiting requests (for timeout handling)
-    std::unordered_map<uint64_t, WaitingRequest*> waiting_requests_map_;
+    std::unordered_map<uint64_t, std::shared_ptr<WaitingRequest>> waiting_requests_map_;
+    std::unordered_map<LoadPromotion*, std::shared_ptr<WaitingBatch>> waiting_batches_;
 
     // Counter for generating unique request IDs
     std::atomic<uint64_t> next_request_id_;

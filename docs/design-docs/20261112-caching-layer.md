@@ -103,6 +103,8 @@ DList selects candidates in shared-list order, but recency follows an unpin/touc
 
 Completing a Folly promise/future can run continuations inline. Notifications and promise completion must not retain locks that those continuations can reacquire. Returning from the loader does not by itself establish that all cache locks have been released.
 
+An admission continuation can run inline on the thread promoting a load. It must not synchronously wait for a pin that needs that thread to make progress. For example, `PinInternal` can claim cell B and then promote cell A before it starts `RunLoad` for B. If A's resumed Translator calls `PinOneCellDirect` for B, it blocks the only caller that can start B. Use a suspending wait for independent work and avoid cyclic dependencies between loads.
+
 Asynchronous API contracts also matter:
 
 - `PinCells()` returns a ready future when a warmed, non-evictable Slot can skip pinning. Otherwise it retains the Slot and resolved IDs and defers pinning and loading until the future is driven. This lets an earlier request evict cells needed by a later, unconsumed future. A borrowed `OpContext` must outlive completion.
@@ -113,6 +115,20 @@ Asynchronous API contracts also matter:
 - [`RunLocalFileIOAsync`](../../include/cachinglayer/LocalFileIOPool.h) runs a blocking file operation on the dedicated local file I/O pool. It preserves the load sequence and any bound Urgent priority. The host enables the pool with `LocalFileIOPool::GetInstance().Configure(workers)`. When disabled (zero workers), file operations submitted through this helper use the default load pool.
 - `SetLoadSchedulingWeights(urgent, high, low)` updates the default load pool, the local file I/O pool and load admission. Each counts its own quota independently.
 - Call Warmup once before ordinary pinning. Background warmup sets `OpContext::runtime_load_priority` to `LoadSchedulingPriority::Low` for priority-aware translators. It uses the slot's own cancellation token and captures the caller's operation sequence ID by value when a caller context is present. Without a caller context, it allocates a new sequence ID. Without a prefetch pool, warmup falls back to foreground execution with the caller's priority.
+
+### Search joining an existing load
+
+When a pin with `LoadSchedulingPriority::Urgent` encounters a cell in `LOADING`, it keeps waiting on the existing promise and promotes the owner's resource waits. Each `RunLoad` has one [LoadingUnit](../../include/cachinglayer/LoadingUnit.h). For a non-urgent load, the first miss creates a one-shot signal shared by the cells claimed together. Resident hits and loads that start Urgent need no signal. A pin that joins multiple batches can promote each of them. An ordinary pin leaves scheduling unchanged.
+
+The node copies the batch handle under its lock only if promotion is still needed. After unlocking, it promotes pending admissions together and then signals DList subscribers outside the admission lock. The Folly cancellation source for this notification is independent of the owner’s cancellation token. The signal stays set for this batch even if the Search leaves. Retries after failure and reloads after eviction start independent batches.
+
+`RunLoad` binds the initial urgency and any promotion signal to a shallow copy of the Folly `RequestContext` for the reservation and Translator call. A nested batch has its own binding. Separate loads sharing a sequence ID do not inherit each other's promotions. Translator work that crosses a thread boundary must preserve the Folly context to participate. Passing the sequence ID alone is insufficient.
+
+- DList retries urgent reservations first while preserving their original timeouts. See [waiting queue integration](20260723-loading-overhead-management-and-accounting.md#9-waiting-queue-integration).
+- Load admission moves pending requests to Urgent in enqueue order and uses Urgent for subsequent requests in the same batch. If the selected head moves, Urgent inherits one turn charged to the original class. [Weighted admission](20260723-loading-overhead-management-and-accounting.md#11-downstream-integration-patterns) and capacity constraints still apply.
+- The scope is the whole batch, including windows before and after the cell Search needs. Executor queues, running tasks, issued I/O and batch publication keep their existing behavior.
+
+Rebuild consumers against the updated headers and library together. DList's private queue storage changed. The Translator interface is unchanged.
 
 ## 6. Prefer CacheSlot When Integrating with LRU
 
