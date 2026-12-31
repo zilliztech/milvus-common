@@ -543,10 +543,12 @@ DList::backgroundLoop() {
             if (restoring) {
                 // Shrink after unlocking so cancelled detached waiters retire outside list_mtx_.
                 restored = std::min<size_t>(64, deferred_requests.size());
-                for (size_t i = deferred_requests.size() - restored; i < deferred_requests.size(); ++i) {
-                    auto& node = deferred_requests[i];
+                // An unchanged queue can be rebuilt from the front in reverse extraction order.
+                for (size_t i = 0; i < restored; ++i) {
+                    auto& node = deferred_requests[deferred_requests.size() - 1 - i];
                     if (waiting_requests_map_.contains(node.value()->request_id)) {
-                        queueFor(*node.value()).insert(std::move(node));
+                        auto& queue = queueFor(*node.value());
+                        queue.insert(queue.begin(), std::move(node));
                     }
                 }
                 restoring = restored < deferred_requests.size();
