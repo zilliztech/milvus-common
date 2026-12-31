@@ -674,7 +674,11 @@ Full scan triggers include
 
 Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
-If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking. Cancellation and timeout remove queued reservations immediately under `list_mtx_`. The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head. At shutdown the request index owns all live waiters, including detached entries. After the worker stops, DList uses that index to fail them without rebuilding their scheduling order.
+If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking.
+
+Cancellation posts cleanup to the EventBase thread. The first path to remove the request ID under `list_mtx_` wins. A retry can reserve resources even after `requestCancellation()` returns if it claims the request before cancellation cleanup. Callers must consume the result and release any successful reservation even after requesting cancellation. A timeout callback also ignores an ID that has already been claimed.
+
+The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head. At shutdown the request index owns all live waiters, including detached entries. After the worker stops, DList uses that index to fail them without rebuilding their scheduling order.
 
 ---
 
@@ -741,7 +745,7 @@ Callers with a configured fallback priority or a separate cancellation token can
 
 Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Assign enum values to the optional runtime priority. The four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
 
-During a CacheSlot load, the controller checks the batch promotion signal for both explicit and context-based admission. The controller links each batch’s pending blocking and asynchronous admissions in enqueue order. It moves them to Urgent together under the controller lock, then rechecks admission. Requests retain their original sequence IDs and wait start times. Equal-sequence requests retain their relative order behind existing Urgent ties. The controller notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
+During a CacheSlot load, both explicit and context-based admission inherit an initially Urgent batch priority. For other batches, the controller checks the promotion signal under its lock. The controller links each batch’s pending blocking and asynchronous admissions in enqueue order. It moves them to Urgent together under the controller lock, then rechecks admission. Requests retain their original sequence IDs and wait start times. Equal-sequence requests retain their relative order behind existing Urgent ties. The controller notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 

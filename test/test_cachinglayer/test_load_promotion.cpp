@@ -131,6 +131,24 @@ class LoadPromotionTest : public testing::Test {
     std::shared_ptr<CacheSlot<Cell>> slot;
 };
 
+TEST_F(LoadPromotionTest, UrgentOwnerBindsPriorityWithoutAPromotionSignal) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    auto other = list->ReserveLoadingResourceWithTimeout({200, 0}, 5s).via(&executor);
+    auto owner = [&] {
+        internal::LoadingUnit load(&search);
+        EXPECT_EQ(load.Claim(), nullptr);
+        auto binding = load.Bind();
+        return list->ReserveLoadingResourceWithTimeout({200, 0}, 10s).via(&executor);
+    }();
+    list->ReleaseLoadingResource({200, 0});
+    EXPECT_TRUE(owner.wait(1s).isReady());
+    EXPECT_FALSE(other.isReady());
+    list->ReleaseLoadingResource({800, 0});
+    EXPECT_TRUE(std::move(owner).get());
+    EXPECT_TRUE(std::move(other).get());
+    list->ReleaseLoadingResource({400, 0});
+}
+
 TEST_F(LoadPromotionTest, RequestLocalReservationsHonorPromotionBeforeAndAfterEnqueue) {
     for (bool before : {true, false}) {
         ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
@@ -642,29 +660,38 @@ class AdmissionPromotionTest : public LoadPromotionTest {
         budget.SetCapacitySlots(previous);
         LoadPromotionTest::TearDown();
     }
+    void
+    CheckSearchJoin(OpContext* owner_ctx) {
+        translator->start.post();
+        auto owner = std::async(std::launch::async, [&] { return slot->PinOneCellDirect(owner_ctx, 0); });
+        EXPECT_EQ(translator->queued.get_future().wait_for(5s), std::future_status::ready);
+        auto other = budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High);
+        auto join = slot->PinCells(&search, {0}).via(&executor);
+        auto second = slot->PinCells(&search, {0}).via(&executor);
+        executor.drain();
+        held.Release();
+        EXPECT_FALSE(other.isReady());
+        translator->finish.post();
+        folly::coro::blockingWait(std::move(other)).Release();
+        auto a = owner.get();
+        auto b = std::move(join).getVia(&executor);
+        auto c = std::move(second).getVia(&executor);
+        EXPECT_EQ(a->get_ith_cell(0), b->get_ith_cell(0));
+        EXPECT_EQ(a->get_ith_cell(0), c->get_ith_cell(0));
+        EXPECT_EQ(translator->loads, 1);
+    }
+
     LoadAdmissionController& budget = LoadAdmissionController::GetInstance();
     const size_t previous = budget.CapacitySlots();
     LoadAdmissionLease held;
 };
 
+TEST_F(AdmissionPromotionTest, UrgentOwnerKeepsPriorityAcrossExecutorSwitchAndJoin) {
+    CheckSearchJoin(&search);
+}
+
 TEST_F(AdmissionPromotionTest, SearchPromotesPendingAdmissionAcrossExecutorSwitch) {
-    translator->start.post();
-    auto owner = std::async(std::launch::async, [&] { return slot->PinOneCellDirect(&low, 0); });
-    EXPECT_EQ(translator->queued.get_future().wait_for(5s), std::future_status::ready);
-    auto other = budget.AcquireAsync({0, 1}, LoadSchedulingPriority::High);
-    auto join = slot->PinCells(&search, {0}).via(&executor);
-    auto second = slot->PinCells(&search, {0}).via(&executor);
-    executor.drain();
-    held.Release();
-    EXPECT_FALSE(other.isReady());
-    translator->finish.post();
-    folly::coro::blockingWait(std::move(other)).Release();
-    auto a = owner.get();
-    auto b = std::move(join).getVia(&executor);
-    auto c = std::move(second).getVia(&executor);
-    EXPECT_EQ(a->get_ith_cell(0), b->get_ith_cell(0));
-    EXPECT_EQ(a->get_ith_cell(0), c->get_ith_cell(0));
-    EXPECT_EQ(translator->loads, 1);
+    CheckSearchJoin(&low);
 }
 
 TEST_F(AdmissionPromotionTest, OrdinaryJoinLeavesBackgroundWarmupAtLowPriority) {

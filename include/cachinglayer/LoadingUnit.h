@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <memory>
+#include <utility>
 
 #include "cachinglayer/LoadAdmissionController.h"
 #include "common/OpContext.h"
@@ -31,10 +32,6 @@ namespace milvus::cachinglayer::internal {
 // locks are never nested and load cancellation stays independent.
 class LoadPromotion {
  public:
-    explicit LoadPromotion(bool urgent)
-        : urgent_(urgent), signal_(urgent ? folly::CancellationSource::invalid() : folly::CancellationSource()) {
-    }
-
     bool
     urgent() const {
         return urgent_.load(std::memory_order_relaxed);
@@ -55,7 +52,7 @@ class LoadPromotion {
     using Admission = LoadAdmissionController::PendingAdmission;
     // Only the controller accesses this list, under its mutex.
     folly::IntrusiveList<Admission, &Admission::batch_hook> waiters_;
-    std::atomic<bool> urgent_;
+    std::atomic<bool> urgent_{false};
     folly::CancellationSource signal_;
 };
 
@@ -70,30 +67,38 @@ class LoadingUnit {
         return urgent_;
     }
 
-    // Only the first miss allocates state. Resident hits do not need a signal.
+    // Only a non-urgent miss needs a signal that later pins can promote.
     std::shared_ptr<LoadPromotion>
     Claim() {
-        if (!promotion_) {
-            promotion_ = std::make_shared<LoadPromotion>(urgent_);
+        if (!urgent_ && !promotion_) {
+            promotion_ = std::make_shared<LoadPromotion>();
         }
         return promotion_;
     }
 
-    // A nested load gets its own signal even when it shares the parent's sequence.
+    // A nested load gets its own binding even when it shares the parent's sequence.
     folly::ShallowCopyRequestContextScopeGuard
     Bind() const {
-        return {key_, std::make_unique<PromotionData>(promotion_)};
+        return {key_, std::make_unique<PromotionData>(*this)};
     }
 
-    static std::shared_ptr<LoadPromotion>
-    CurrentPromotion() {
+    // Initial urgency is immutable. A later promotion must be checked under each queue lock.
+    static std::pair<LoadSchedulingPriority, std::shared_ptr<LoadPromotion>>
+    Resolve(LoadSchedulingPriority priority) {
+        if (priority == LoadSchedulingPriority::Urgent) {
+            return {priority, nullptr};
+        }
         const auto* ctx = folly::RequestContext::try_get();
         const auto* data = ctx ? dynamic_cast<const PromotionData*>(ctx->getContextData(key_)) : nullptr;
-        return data ? data->value() : nullptr;
+        if (!data) {
+            return {priority, nullptr};
+        }
+        const auto& load = data->value();
+        return {load.urgent_ ? LoadSchedulingPriority::Urgent : priority, load.promotion_};
     }
 
  private:
-    using PromotionData = folly::ImmutableRequestData<std::shared_ptr<LoadPromotion>>;
+    using PromotionData = folly::ImmutableRequestData<LoadingUnit>;
     static const folly::RequestToken key_;
 
     const bool urgent_;

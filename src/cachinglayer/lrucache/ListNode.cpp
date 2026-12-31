@@ -141,7 +141,7 @@ ListNode::pin(LoadingUnit& load) {
             case State::LOADING: {
                 // Pin now to avoid taking the lock again in deferValue.
                 pin_count_.fetch_add(1);
-                if (load.urgent() && !load_promise_->promotion->urgent()) {
+                if (load.urgent() && load_promise_->promotion && !load_promise_->promotion->urgent()) {
                     promotion = load_promise_->promotion;
                 }
                 auto p = NodePin(this);

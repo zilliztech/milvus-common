@@ -1041,12 +1041,12 @@ DList::notifyWaitingRequests(RetryReason reason) {
 void
 DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
                              OpContext* ctx) {
-    const bool urgent = ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
-    const auto batch = urgent ? nullptr : LoadingUnit::CurrentPromotion();
+    const auto [priority, batch] = LoadingUnit::Resolve(LoadAdmissionController::ResolvePriority(ctx));
     // The admission controller can already see Urgent while this DList's
     // callback is pending. Join the existing group until it moves together.
     auto group_it = batch ? waiting_batches_.find(batch.get()) : waiting_batches_.end();
-    request->urgent = urgent || (batch && batch->urgent() && group_it == waiting_batches_.end());
+    request->urgent =
+        priority == LoadSchedulingPriority::Urgent || (batch && batch->urgent() && group_it == waiting_batches_.end());
     const auto request_id = request->request_id;
     auto& queue = queueFor(*request);
     const auto entry = queue.insert(request).first;

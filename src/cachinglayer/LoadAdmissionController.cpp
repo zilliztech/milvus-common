@@ -35,11 +35,6 @@ namespace milvus::cachinglayer {
 
 namespace {
 
-std::shared_ptr<internal::LoadPromotion>
-AdmissionPromotion(LoadSchedulingPriority priority) {
-    return priority == LoadSchedulingPriority::Urgent ? nullptr : internal::LoadingUnit::CurrentPromotion();
-}
-
 LoadSchedulingPriority
 EffectivePriority(LoadSchedulingPriority priority, const std::shared_ptr<internal::LoadPromotion>& promotion) {
     return promotion && promotion->urgent() ? LoadSchedulingPriority::Urgent : priority;
@@ -119,13 +114,14 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
 }
 
 folly::coro::Future<LoadAdmissionLease>
-LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
+LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request,
+                                      const LoadSchedulingPriority requested_priority,
                                       const folly::CancellationToken& cancellation_token, uint64_t sequence_id) {
     if (sequence_id == 0) {
         sequence_id = std::numeric_limits<uint64_t>::max();
     }
     auto [promise, future] = folly::coro::makePromiseContract<LoadAdmissionLease>();
-    const auto promotion = AdmissionPromotion(priority);
+    const auto [priority, promotion] = internal::LoadingUnit::Resolve(requested_priority);
     PendingResolution resolution;
     bool admitted = false;
     bool cancelled = false;
@@ -178,9 +174,10 @@ LoadAdmissionController::Acquire(const LoadAdmissionRequest request, const LoadS
 }
 
 bool
-LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
+LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request,
+                                      const LoadSchedulingPriority requested_priority,
                                       const folly::CancellationToken& cancellation_token) {
-    const auto promotion = AdmissionPromotion(priority);
+    const auto [priority, promotion] = internal::LoadingUnit::Resolve(requested_priority);
     PendingResolution resolution;
     bool admitted = false;
     {
@@ -224,8 +221,8 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
 }
 
 bool
-LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, LoadSchedulingPriority priority) {
-    const auto promotion = AdmissionPromotion(priority);
+LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, LoadSchedulingPriority requested_priority) {
+    const auto [priority, promotion] = internal::LoadingUnit::Resolve(requested_priority);
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
