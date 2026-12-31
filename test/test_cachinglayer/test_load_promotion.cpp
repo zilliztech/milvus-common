@@ -246,6 +246,72 @@ TEST_F(LoadPromotionTest, PromotionPublishesAllReservationsBeforeRetry) {
     list->ReleaseLoadingResource({400, 0});
 }
 
+TEST_F(LoadPromotionTest, PublishedReservationIsAlreadySubscribed) {
+    for (bool inline_promotion : {false, true}) {
+        ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+        auto ordinary = list->ReserveLoadingResourceWithTimeout({200, 0}, 5s).via(&executor);
+        internal::LoadingUnit load(&low);
+        auto promotion = load.Claim();
+        auto binding = load.Bind();
+        auto* sync = SyncPoint::GetInstance();
+        sync->Reset();
+        auto reset = folly::makeGuard([&] { sync->Reset(); });
+        if (inline_promotion) {
+            sync->SetCallBack("DList::BeforePromotionSubscription", [&](void*) { promotion->Promote(); });
+        }
+        sync->SetCallBack("DList::BatchPublished", [&](void*) {
+            if (!inline_promotion) {
+                promotion->Promote();
+            }
+            list->ReleaseLoadingResource({200, 0});
+            const auto until = std::chrono::steady_clock::now() + 2s;
+            while (internal::DListTestFriend::get_waiting_request_count(*list) > 1 &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+        });
+        sync->EnableProcessing();
+        auto owner = list->ReserveLoadingResourceWithTimeout({200, 0}, -1ms).via(&executor);
+        EXPECT_TRUE(owner.wait(1s).isReady());
+        EXPECT_FALSE(ordinary.isReady());
+        list->ReleaseLoadingResource({800, 0});
+        EXPECT_TRUE(std::move(owner).get());
+        EXPECT_TRUE(std::move(ordinary).get());
+        list->ReleaseLoadingResource({400, 0});
+    }
+}
+
+TEST_F(LoadPromotionTest, FullRetryReconsidersUrgentWaitersBeforeOrdinaryWork) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    std::vector<folly::Future<bool>> urgent;
+    urgent.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        urgent.push_back(list->ReserveLoadingResourceWithTimeout({1, 0}, -1ms, &search).via(&executor));
+    }
+    auto ordinary = list->ReserveLoadingResourceWithTimeout({2, 0}, -1ms);
+    const auto worker = internal::DListTestFriend::background_thread_id(*list);
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    std::atomic<bool> released{false};
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::WaitingBatchComplete", [&](void* more) {
+        if (std::this_thread::get_id() == worker && *static_cast<bool*>(more) && !released.exchange(true)) {
+            list->ReleaseLoadingResource({2, 0});
+        }
+    });
+    sync->EnableProcessing();
+    list->ReleaseLoadingResource({0, 0});
+    EXPECT_TRUE(urgent.front().wait(2s).isReady());
+    EXPECT_TRUE(released);
+    EXPECT_FALSE(ordinary.isReady());
+    list->ReleaseLoadingResource({998, 0});
+    EXPECT_TRUE(std::move(ordinary).get());
+    for (auto& future : urgent) {
+        EXPECT_TRUE(std::move(future).get());
+    }
+    list->ReleaseLoadingResource({66, 0});
+}
+
 TEST_F(LoadPromotionTest, UrgentDeadlineCanTightenBetweenPromotionBatches) {
     const ResourceUsage limit{1000, 1};
     auto queue = std::make_shared<internal::DList>(true, limit, limit, limit, EvictionConfig{0, false, 600});

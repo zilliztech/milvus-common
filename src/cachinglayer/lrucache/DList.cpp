@@ -490,7 +490,7 @@ DList::backgroundLoop() {
         }
 
         std::vector<WaitingRequestCompletion> completions;
-        std::vector<WaitingQueue::node_type> cancelled;
+        size_t restored = 0;
         {
             std::unique_lock lock(list_mtx_);
             // 2. Memory pressure, release refusals and node lock contention can clear without a notification.
@@ -539,18 +539,15 @@ DList::backgroundLoop() {
             // 4. Process one batch under list_mtx_, then unlock before the next batch so other
             // threads can use the list. Both reservation attempts and reinsertion are limited to 64.
             if (restoring) {
-                // Put unsuccessful requests back only after the scan has finished.
-                for (size_t i = 0; i < 64 && !deferred_requests.empty(); ++i) {
-                    auto& node = deferred_requests.back();
+                // Shrink after unlocking so cancelled detached waiters retire outside list_mtx_.
+                restored = std::min<size_t>(64, deferred_requests.size());
+                for (size_t i = deferred_requests.size() - restored; i < deferred_requests.size(); ++i) {
+                    auto& node = deferred_requests[i];
                     if (waiting_requests_map_.contains(node.value()->request_id)) {
                         queueFor(*node.value()).insert(std::move(node));
-                    } else {
-                        // Destroy a cancelled detached waiter after unlocking.
-                        cancelled.push_back(std::move(node));
                     }
-                    deferred_requests.pop_back();
                 }
-                restoring = !deferred_requests.empty();
+                restoring = restored < deferred_requests.size();
             } else if (scanning) {
                 scanning = handleWaitingRequests(completions, deferred_requests, blocked_deadline, promotions_only);
                 if (!scanning) {
@@ -558,10 +555,14 @@ DList::backgroundLoop() {
                 }
             }
             if (!scanning && !restoring) {
+                deferred_urgent_ = false;
                 blocked_deadline.reset();
             }
             // Resource releases need to wake this worker only while requests are still waiting.
             reservation_notifications_needed_ = !waiting_requests_map_.empty();
+        }
+        if (restored) {
+            deferred_requests.resize(deferred_requests.size() - restored);
         }
         // 5. Deliver results after unlocking, on the EventBase thread. Delivering a result can run
         // caller code that destroys DList. Its destructor waits for this worker to exit, so doing
@@ -1123,19 +1124,29 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
         });
     }
 
-    // Late registration can run the callback inline, including when a
-    // Search joined while the first request was being queued.
     if (subscribe) {
         auto group = request->batch;
-        lock.unlock();
+        // A late subscription may invoke the callback inline under list_mtx_.
+        // In that case it only sets the flag and registration finishes the move.
+        TEST_SYNC_POINT("DList::BeforePromotionSubscription");
         group->callback.emplace(batch->token(), [weak_self, weak = std::weak_ptr(group)] {
-            auto self = weak_self.lock();
             auto group = weak.lock();
-            if (self && group) {
-                self->promoteWaitingBatch(*group);
+            if (!group || !group->ready.test_and_set()) {
+                return;
+            }
+            if (auto self = weak_self.lock()) {
+                {
+                    std::lock_guard lock(self->list_mtx_);
+                    self->promoteWaitingBatchLocked(*group);
+                }
                 TEST_SYNC_POINT("DList::AfterPromotion");
             }
         });
+        if (group->ready.test_and_set()) {
+            promoteWaitingBatchLocked(*group);
+        }
+        lock.unlock();
+        TEST_SYNC_POINT("DList::BatchPublished");
     }
 }
 
@@ -1151,8 +1162,7 @@ DList::unlinkWaitingRequest(WaitingRequest& request) {
 }
 
 void
-DList::promoteWaitingBatch(WaitingBatch& batch) {
-    std::lock_guard lock(list_mtx_);
+DList::promoteWaitingBatchLocked(WaitingBatch& batch) {
     if (batch.requests.empty()) {
         return;
     }
@@ -1164,6 +1174,8 @@ DList::promoteWaitingBatch(WaitingBatch& batch) {
         if (node) {
             promoted_queue_.insert(std::move(node));
             moved = true;
+        } else {
+            deferred_urgent_ = true;
         }
     }
     batch.requests.clear();
@@ -1187,6 +1199,7 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         promoted_queue_.size() + (promotions_only ? 0 : waiting_queue_.size() + urgent_queue_.size());
     completions.reserve(std::min(kBatchSize, candidates));
     size_t processed = 0;
+    bool checked_ordinary = false;
     // A new urgent waiter can tighten the bound between batches without a resource change.
     if (promotions_only && !urgent_queue_.empty()) {
         const auto deadline = (*urgent_queue_.begin())->deadline;
@@ -1213,6 +1226,15 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         }
         if (processed++ == kBatchSize) {
             return true;
+        }
+        // Finish the urgent prefix before checking for new capacity. Restarting
+        // after every notification could starve later equal-deadline urgent peers.
+        if (&queue == &waiting_queue_ && deferred_urgent_ && !checked_ordinary) {
+            checked_ordinary = true;
+            std::lock_guard wake(background_mtx_);
+            if (waiting_requests_pending_) {
+                return false;  // Restore first. The pending notification starts a full scan.
+            }
         }
         // Allocate completion storage before claiming a request or reserving its resources.
         auto& completion = completions.emplace_back();
@@ -1288,6 +1310,7 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
             auto& node = deferred_requests.emplace_back();
             node = queue.extract(queue.begin());
             auto& request = node.value();
+            deferred_urgent_ |= request->urgent;
             request->required_size = required_size;
             blocked_deadline = request->deadline;
             LOG_DEBUG("[MCL] Request {} of size {} cannot be satisfied, checking eligible peers.", request->request_id,

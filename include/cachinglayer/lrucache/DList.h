@@ -270,6 +270,8 @@ class DList : public std::enable_shared_from_this<DList> {
         std::shared_ptr<LoadPromotion> promotion;
         folly::IntrusiveList<WaitingRequest, &WaitingRequest::batch_hook> requests;
         std::optional<folly::CancellationCallback> callback;
+        // The second of registration and notification performs the promotion.
+        std::atomic_flag ready;
     };
 
     // Own a claimed result and any retired request until notification outside list_mtx_.
@@ -313,7 +315,7 @@ class DList : public std::enable_shared_from_this<DList> {
                           OpContext* ctx, std::unique_lock<std::mutex>& lock);
 
     void
-    promoteWaitingBatch(WaitingBatch& batch);
+    promoteWaitingBatchLocked(WaitingBatch& batch);
 
     void
     unlinkWaitingRequest(WaitingRequest& request);
@@ -425,6 +427,7 @@ class DList : public std::enable_shared_from_this<DList> {
     const bool eviction_enabled_;
     const EvictionConfig eviction_config_;
 
+    bool deferred_urgent_{false};        // Protected by list_mtx_, reset after restoration.
     bool periodic_retry_needed_{false};  // Protected by list_mtx_.
 
     std::thread background_worker_;
