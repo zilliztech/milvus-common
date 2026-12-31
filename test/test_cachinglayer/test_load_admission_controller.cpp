@@ -1195,21 +1195,33 @@ TEST_F(LoadAdmissionControllerAsyncTest, OversizedRequestRunsExclusively) {
 
 TEST_F(LoadAdmissionControllerAsyncTest, PromotionKeepsBatchFifoBehindExistingUrgentTies) {
     budget_.SetCapacitySlots(1);
-    auto held = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
-    auto urgent = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent, {}, 10);
-    internal::LoadingUnit load(nullptr);
-    auto promotion = load.Claim();
-    auto binding = load.Bind();
-    auto first = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, 10);
-    auto second = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, 10);
-    promotion->Promote();
-    held.Release();
-    ASSERT_TRUE(urgent.isReady());
-    folly::coro::blockingWait(std::move(urgent)).Release();
-    ASSERT_TRUE(first.isReady());
-    EXPECT_FALSE(second.isReady());
-    folly::coro::blockingWait(std::move(first)).Release();
-    ASSERT_TRUE(second.isReady());
+    for (uint64_t sequence : {10, 0}) {
+        auto held = folly::coro::blockingWait(budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::High));
+        auto urgent = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent, {}, sequence);
+        auto unsequenced = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Urgent);
+        internal::LoadingUnit load(nullptr);
+        auto promotion = load.Claim();
+        auto binding = load.Bind();
+        auto first = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
+        auto second = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
+        promotion->Promote();
+        held.Release();
+        ASSERT_TRUE(urgent.isReady());
+        folly::coro::blockingWait(std::move(urgent)).Release();
+        if (sequence == 0) {
+            ASSERT_TRUE(unsequenced.isReady());
+            folly::coro::blockingWait(std::move(unsequenced)).Release();
+        }
+        ASSERT_TRUE(first.isReady());
+        EXPECT_FALSE(second.isReady());
+        folly::coro::blockingWait(std::move(first)).Release();
+        ASSERT_TRUE(second.isReady());
+        folly::coro::blockingWait(std::move(second)).Release();
+        if (sequence != 0) {
+            ASSERT_TRUE(unsequenced.isReady());
+            folly::coro::blockingWait(std::move(unsequenced)).Release();
+        }
+    }
 }
 
 TEST_F(LoadAdmissionControllerAsyncTest, PromotionPreservesBlockedHeadTurn) {

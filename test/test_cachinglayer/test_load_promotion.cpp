@@ -246,6 +246,25 @@ TEST_F(LoadPromotionTest, PromotionPublishesAllReservationsBeforeRetry) {
     list->ReleaseLoadingResource({400, 0});
 }
 
+TEST_F(LoadPromotionTest, QueueClearIncludesDetachedWaiters) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    auto waiting = list->ReserveLoadingResourceWithTimeout({200, 0}, -1ms, &search).via(&executor);
+    const auto worker = internal::DListTestFriend::background_thread_id(*list);
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::WaitingBatchComplete", [&](void* more) {
+        if (std::this_thread::get_id() == worker && *static_cast<bool*>(more)) {
+            internal::DListTestFriend::test_clear_waiting_queue(list.get());
+        }
+    });
+    sync->EnableProcessing();
+    list->ReleaseLoadingResource({0, 0});
+    ASSERT_TRUE(waiting.wait(1s).isReady());
+    EXPECT_FALSE(std::move(waiting).get());
+    list->ReleaseLoadingResource(capacity);
+}
+
 TEST_F(LoadPromotionTest, FailedSubscriptionRollsBackWaiterAndBatch) {
     ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
     internal::LoadingUnit load(&low);

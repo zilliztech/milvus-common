@@ -674,7 +674,7 @@ Full scan triggers include
 
 Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
-If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking. Cancellation and timeout remove queued reservations immediately under `list_mtx_`. The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head.
+If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking. Cancellation and timeout remove queued reservations immediately under `list_mtx_`. The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head. At shutdown the request index owns all live waiters, including detached entries. After the worker stops, DList uses that index to fail them without rebuilding their scheduling order.
 
 ---
 

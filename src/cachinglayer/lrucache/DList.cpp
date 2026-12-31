@@ -578,14 +578,7 @@ DList::backgroundLoop() {
         bool more_batches = scanning || restoring;
         TEST_SYNC_POINT_CALLBACK("DList::WaitingBatchComplete", &more_batches);
     }
-    // 6. Before exiting, return any temporarily removed requests to the queue. Shutdown waits for
-    // this worker to exit, then clears the queue and reports failure to all remaining callers.
-    std::lock_guard lock(list_mtx_);
-    for (auto& request : deferred_requests) {
-        if (waiting_requests_map_.contains(request.value()->request_id)) {
-            queueFor(*request.value()).insert(std::move(request));
-        }
-    }
+    // The request index owns live detached waiters until clearWaitingQueue().
 }
 
 std::string
@@ -1359,17 +1352,17 @@ DList::clearWaitingQueue() {
     auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
     {
         std::unique_lock<std::mutex> lock(list_mtx_);
-        completions.reserve(waiting_queue_.size() + urgent_queue_.size() + promoted_queue_.size());
-        for (auto* queue : {&waiting_queue_, &urgent_queue_, &promoted_queue_}) {
-            while (!queue->empty()) {
-                auto& completion = completions.emplace_back();
-                completion.retired = std::move(queue->extract(queue->begin()).value());
-                auto& request = *completion.retired;
-                unlinkWaitingRequest(request);
-                waiting_requests_map_.erase(request.request_id);
-                completion.SetResult(request, false);
-            }
+        completions.reserve(waiting_requests_map_.size());
+        for (auto& [id, request] : waiting_requests_map_) {
+            auto& completion = completions.emplace_back();
+            unlinkWaitingRequest(*request);
+            completion.SetResult(*request, false);
+            completion.retired = std::move(request);
         }
+        waiting_requests_map_.clear();
+        waiting_queue_.clear();
+        urgent_queue_.clear();
+        promoted_queue_.clear();
         reservation_notifications_needed_ = false;
     }
 }

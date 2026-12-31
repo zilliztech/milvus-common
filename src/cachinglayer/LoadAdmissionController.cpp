@@ -35,6 +35,11 @@ namespace milvus::cachinglayer {
 
 namespace {
 
+std::shared_ptr<internal::LoadPromotion>
+AdmissionPromotion(LoadSchedulingPriority priority) {
+    return priority == LoadSchedulingPriority::Urgent ? nullptr : internal::LoadingUnit::CurrentPromotion();
+}
+
 LoadSchedulingPriority
 EffectivePriority(LoadSchedulingPriority priority, const std::shared_ptr<internal::LoadPromotion>& promotion) {
     return promotion && promotion->urgent() ? LoadSchedulingPriority::Urgent : priority;
@@ -120,7 +125,7 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
         sequence_id = std::numeric_limits<uint64_t>::max();
     }
     auto [promise, future] = folly::coro::makePromiseContract<LoadAdmissionLease>();
-    const auto promotion = internal::LoadingUnit::CurrentPromotion();
+    const auto promotion = AdmissionPromotion(priority);
     PendingResolution resolution;
     bool admitted = false;
     bool cancelled = false;
@@ -175,7 +180,7 @@ LoadAdmissionController::Acquire(const LoadAdmissionRequest request, const LoadS
 bool
 LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
                                       const folly::CancellationToken& cancellation_token) {
-    const auto promotion = internal::LoadingUnit::CurrentPromotion();
+    const auto promotion = AdmissionPromotion(priority);
     PendingResolution resolution;
     bool admitted = false;
     {
@@ -220,7 +225,7 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
 
 bool
 LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, LoadSchedulingPriority priority) {
-    const auto promotion = internal::LoadingUnit::CurrentPromotion();
+    const auto promotion = AdmissionPromotion(priority);
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
@@ -635,7 +640,11 @@ LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
                     waiter.queue_position == selected.begin()) {
                     transferred_head_ = &waiter;
                 }
-                waiter.queue_position = urgent.insert(waiter.queue->extract(waiter.queue_position));
+                auto node = waiter.queue->extract(waiter.queue_position);
+                // Unsequenced admissions always follow all existing ties.
+                waiter.queue_position = node.key() == std::numeric_limits<uint64_t>::max()
+                                            ? urgent.insert(urgent.end(), std::move(node))
+                                            : urgent.insert(std::move(node));
                 waiter.queue = &urgent;
                 waiter.priority = LoadSchedulingPriority::Urgent;
             }
