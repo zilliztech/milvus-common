@@ -11,6 +11,7 @@
 #pragma once
 
 #include <folly/CancellationToken.h>
+#include <folly/container/IntrusiveList.h>
 #include <folly/futures/Future.h>
 #include <folly/futures/SharedPromise.h>
 #include <folly/io/async/EventBase.h>
@@ -208,6 +209,8 @@ class DList : public std::enable_shared_from_this<DList> {
     friend class DListTestFriend;
     friend class ListNode;
 
+    struct WaitingBatch;
+
     // Waiting request for timeout-based memory reservation
     struct WaitingRequest {
         ResourceUsage required_size;  // initial policy-derived scaled requirement used for queue ordering
@@ -220,7 +223,8 @@ class DList : public std::enable_shared_from_this<DList> {
         bool use_resource_promise{false};
         uint64_t request_id;
         std::optional<folly::CancellationCallback> cancel_cb{std::nullopt};
-        std::optional<folly::CancellationCallback> promotion_cb;
+        std::shared_ptr<WaitingBatch> batch;
+        folly::IntrusiveListHook batch_hook;
         bool urgent{false};
 
         auto
@@ -258,6 +262,14 @@ class DList : public std::enable_shared_from_this<DList> {
         loadingOverheadConfig() const {
             return loading_overhead_config ? &loading_overhead_config.value() : nullptr;
         }
+    };
+
+    // One subscription per batch per DList. Waiters retain it through retirement
+    // so unregistering a callback never waits under list_mtx_.
+    struct WaitingBatch {
+        std::shared_ptr<LoadPromotion> promotion;
+        folly::IntrusiveList<WaitingRequest, &WaitingRequest::batch_hook> requests;
+        std::optional<folly::CancellationCallback> callback;
     };
 
     // Own a claimed result and any retired request until notification outside list_mtx_.
@@ -301,7 +313,10 @@ class DList : public std::enable_shared_from_this<DList> {
                           OpContext* ctx, std::unique_lock<std::mutex>& lock);
 
     void
-    promoteWaitingRequest(const std::shared_ptr<WaitingRequest>& request);
+    promoteWaitingBatch(WaitingBatch& batch);
+
+    void
+    unlinkWaitingRequest(WaitingRequest& request);
 
     // reserveResource without taking lock, must be called with lock held.
     bool
@@ -435,7 +450,8 @@ class DList : public std::enable_shared_from_this<DList> {
     std::atomic<bool> reservation_notifications_needed_{false};
 
     // Quick lookup map for waiting requests (for timeout handling)
-    std::unordered_map<uint64_t, WaitingRequest*> waiting_requests_map_;
+    std::unordered_map<uint64_t, std::shared_ptr<WaitingRequest>> waiting_requests_map_;
+    std::unordered_map<LoadPromotion*, std::shared_ptr<WaitingBatch>> waiting_batches_;
 
     // Counter for generating unique request IDs
     std::atomic<uint64_t> next_request_id_;

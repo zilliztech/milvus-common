@@ -638,7 +638,7 @@ deadline, urgency, promotion subscription and cancellation state
 
 The failed initial attempt has already rolled back Group state. On every retry, DList recomputes the Group transition using the latest policy, active demand, binding set, and booked amount.
 
-An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. Both request-local and Group-aware reservations observe the batch, including reservations made without an explicit operation context. DList orders urgent and ordinary waiters separately. Within each priority, earlier deadlines come first, followed by smaller estimated size and then request ID. A promotion transfers the existing entry under `list_mtx_` without changing the deadline or reserving any resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
+An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. Both request-local and Group-aware reservations observe the batch, including reservations made without an explicit operation context. DList orders urgent and ordinary waiters separately. Within each priority, earlier deadlines come first, followed by smaller estimated size and then request ID. Each DList subscribes once per waiting batch. Under `list_mtx_`, a promotion transfers all of the batch’s pending reservations before waking the worker. Reservations queued while the notification is in flight join the same group. Promotion preserves deadlines and reserves no resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
 
 ### 9.1 Requirement Changes
 
@@ -658,7 +658,7 @@ Finite waiters retain the exact `steady_clock::now() + timeout` deadline. Indefi
 
 ### 9.2 Reprocessing Triggers
 
-A promotion alone only retries newly urgent entries. DList transfers their existing tree nodes to a separate ordered set. An earlier blocked urgent deadline still limits these retries. On failure, the worker restores the entry to the regular urgent set. A promotion during a detached retry takes effect on reinsertion. When a full scan is due, the worker considers both urgent sets together in deadline, size and request ID order before ordinary waiters.
+A promotion alone only retries newly urgent entries. DList transfers their existing tree nodes to a separate ordered set. An earlier blocked urgent deadline still limits these retries. On failure, the worker restores the entry to the regular urgent set. A promotion during a detached retry takes effect on reinsertion. At each batch boundary, a pending capacity change interrupts a promotion-only scan. The worker first restores detached entries. During a full scan, it considers both urgent sets together in deadline, size and request ID order before ordinary waiters.
 
 Full scans follow changes to available capacity or a policy-derived requirement. Triggers include
 

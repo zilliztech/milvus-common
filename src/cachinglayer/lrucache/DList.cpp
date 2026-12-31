@@ -511,6 +511,17 @@ DList::backgroundLoop() {
                 }
                 next_eviction = std::chrono::steady_clock::now() + eviction_interval;
             }
+            // A capacity change supersedes a partial scan. Restore detached
+            // waiters before making another admission decision across both sets.
+            if (promotions_only && !restoring) {
+                std::lock_guard wake(background_mtx_);
+                retry_requested |= std::exchange(waiting_requests_pending_, false);
+                if (retry_requested) {
+                    scanning = false;
+                    restoring = !deferred_requests.empty();
+                    blocked_deadline.reset();
+                }
+            }
             // 3. Start a requested scan once the previous scan and reinsertion are finished.
             // Clear the retry flag; reservation attempts set it again if still blocked.
             if (!scanning && !restoring && (retry_requested || promotions_only)) {
@@ -1023,13 +1034,30 @@ void
 DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
                              OpContext* ctx, std::unique_lock<std::mutex>& lock) {
     const auto batch = LoadingUnit::CurrentPromotion();
-    request->urgent =
-        (batch && batch->urgent()) || (ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent);
+    // The admission controller can already see Urgent while this DList's
+    // callback is pending. Join the existing group until it moves together.
+    auto group_it = batch ? waiting_batches_.find(batch.get()) : waiting_batches_.end();
+    request->urgent = (batch && batch->urgent() && group_it == waiting_batches_.end()) ||
+                      (ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent);
     const auto request_id = request->request_id;
     auto& queue = queueFor(*request);
     const auto entry = queue.insert(request).first;
-    auto rollback = folly::makeGuard([&] { queue.erase(entry); });
-    waiting_requests_map_.emplace(request_id, request.get());
+    auto rollback = folly::makeGuard([&] {
+        waiting_requests_map_.erase(request_id);
+        queue.erase(entry);
+    });
+    waiting_requests_map_.emplace(request_id, request);
+    bool subscribe = false;
+    if (batch && !request->urgent) {
+        if (group_it == waiting_batches_.end()) {
+            auto group = std::make_shared<WaitingBatch>();
+            group->promotion = batch;
+            group_it = waiting_batches_.emplace(batch.get(), std::move(group)).first;
+            subscribe = true;
+        }
+        request->batch = group_it->second;
+        request->batch->requests.push_back(*request);
+    }
     rollback.dismiss();
     LOG_DEBUG("[MCL] Queued request {} size {} timeout {}ms", request_id, request->required_size.ToString(),
               timeout.count());
@@ -1087,38 +1115,57 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
         });
     }
 
-    // Registration can immediately invoke the callback. Keep the waiter alive
-    // across unlock even if admission or cancellation wins that race.
-    if (!request->urgent && batch) {
+    // Late registration can run the callback inline, including when a
+    // Search joined while the first request was being queued.
+    if (subscribe) {
         lock.unlock();
-        request->promotion_cb.emplace(batch->token(), [weak_self, weak = std::weak_ptr(request)] {
+        request->batch->callback.emplace(batch->token(), [weak_self, weak = std::weak_ptr(request->batch)] {
             auto self = weak_self.lock();
-            auto request = weak.lock();
-            if (self && request) {
-                self->promoteWaitingRequest(request);
+            auto group = weak.lock();
+            if (self && group) {
+                self->promoteWaitingBatch(*group);
+                TEST_SYNC_POINT("DList::AfterPromotion");
             }
         });
     }
 }
 
 void
-DList::promoteWaitingRequest(const std::shared_ptr<WaitingRequest>& request) {
+DList::unlinkWaitingRequest(WaitingRequest& request) {
+    if (!request.batch_hook.is_linked()) {
+        return;
+    }
+    request.batch_hook.unlink();
+    if (request.batch->requests.empty()) {
+        waiting_batches_.erase(request.batch->promotion.get());
+    }
+}
+
+void
+DList::promoteWaitingBatch(WaitingBatch& batch) {
     std::lock_guard lock(list_mtx_);
-    if (request->urgent || !waiting_requests_map_.contains(request->request_id)) {
+    if (batch.requests.empty()) {
         return;
     }
-    // A deferred waiter is already detached. The worker reinserts it with its new rank.
-    auto node = waiting_queue_.extract(request);
-    request->urgent = true;
-    if (!node) {
-        return;
+    bool moved = false;
+    for (auto& request : batch.requests) {
+        // A detached request picks up its new rank on reinsertion.
+        auto node = waiting_queue_.extract(waiting_requests_map_.at(request.request_id));
+        request.urgent = true;
+        if (node) {
+            promoted_queue_.insert(std::move(node));
+            moved = true;
+        }
     }
-    promoted_queue_.insert(std::move(node));
-    {
-        std::lock_guard wake(background_mtx_);
-        promotions_pending_ = true;
+    batch.requests.clear();
+    waiting_batches_.erase(batch.promotion.get());
+    if (moved) {
+        {
+            std::lock_guard wake(background_mtx_);
+            promotions_pending_ = true;
+        }
+        background_cv_.notify_one();
     }
-    background_cv_.notify_one();
 }
 
 bool
@@ -1158,6 +1205,7 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         const auto& request_ptr_ref = *queue.begin();
         auto retire = [&]() -> const std::shared_ptr<WaitingRequest>& {
             completion.retired = std::move(queue.extract(queue.begin()).value());
+            unlinkWaitingRequest(*completion.retired);
             return completion.retired;
         };
 
@@ -1290,6 +1338,7 @@ DList::failWaitingRequest(uint64_t request_id, const char* reason, std::vector<W
     auto& completion = completions.emplace_back();
     LOG_WARN("[MCL] Waiting request {} {}.", request_id, reason);
     completion.SetResult(*it->second, false);
+    unlinkWaitingRequest(*it->second);
     waiting_requests_map_.erase(it);
     notifyWaitingRequests();
 }
@@ -1300,14 +1349,16 @@ DList::clearWaitingQueue() {
     auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
     {
         std::unique_lock<std::mutex> lock(list_mtx_);
-        urgent_queue_.merge(promoted_queue_);
-        while (!urgent_queue_.empty() || !waiting_queue_.empty()) {
-            auto& queue = urgent_queue_.empty() ? waiting_queue_ : urgent_queue_;
-            auto& completion = completions.emplace_back();
-            completion.retired = std::move(queue.extract(queue.begin()).value());
-            auto& request = completion.retired;
-            if (waiting_requests_map_.erase(request->request_id) > 0) {
-                completion.SetResult(*request, false);
+        completions.reserve(waiting_queue_.size() + urgent_queue_.size() + promoted_queue_.size());
+        for (auto* queue : {&waiting_queue_, &urgent_queue_, &promoted_queue_}) {
+            while (!queue->empty()) {
+                auto& completion = completions.emplace_back();
+                completion.retired = std::move(queue->extract(queue->begin()).value());
+                auto& request = *completion.retired;
+                unlinkWaitingRequest(request);
+                if (waiting_requests_map_.erase(request.request_id) > 0) {
+                    completion.SetResult(request, false);
+                }
             }
         }
         reservation_notifications_needed_ = false;
