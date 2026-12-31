@@ -109,6 +109,8 @@ class LoadAdmissionController {
 
     // Asynchronously waits for a cancellable RAII reservation. A zero sequence
     // ID places the request after numbered loads in the same priority class.
+    // Either overload can resume a continuation inline on a promoting pin.
+    // Never block that thread waiting for a cell the pin still needs to load.
     [[nodiscard]] folly::coro::Future<LoadAdmissionLease>
     AcquireAsync(LoadAdmissionRequest request, LoadSchedulingPriority priority,
                  const folly::CancellationToken& cancellation_token = {}, uint64_t sequence_id = 0);

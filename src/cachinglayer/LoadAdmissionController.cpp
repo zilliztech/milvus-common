@@ -631,7 +631,9 @@ LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
         if (!batch.waiters_.empty()) {
             auto& urgent = pending_[static_cast<size_t>(LoadSchedulingPriority::Urgent)];
             auto& selected = pending_[static_cast<size_t>(next_priority_)];
-            // Move all ties in submission order before any of them can take capacity.
+            // Insert each run before the same successor, after all earlier ties.
+            auto sequence = std::numeric_limits<uint64_t>::max();
+            auto successor = urgent.end();
             while (!batch.waiters_.empty()) {
                 auto& waiter = batch.waiters_.front();
                 batch.waiters_.pop_front();
@@ -640,10 +642,12 @@ LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
                     transferred_head_ = &waiter;
                 }
                 auto node = waiter.queue->extract(waiter.queue_position);
-                // Unsequenced admissions always follow all existing ties.
-                waiter.queue_position = node.key() == std::numeric_limits<uint64_t>::max()
-                                            ? urgent.insert(urgent.end(), std::move(node))
-                                            : urgent.insert(std::move(node));
+                if (node.key() != sequence) {
+                    sequence = node.key();
+                    successor =
+                        sequence == std::numeric_limits<uint64_t>::max() ? urgent.end() : urgent.upper_bound(sequence);
+                }
+                waiter.queue_position = urgent.insert(successor, std::move(node));
                 waiter.queue = &urgent;
                 waiter.priority = LoadSchedulingPriority::Urgent;
             }

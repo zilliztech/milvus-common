@@ -103,6 +103,8 @@ DList selects candidates in shared-list order, but recency follows an unpin/touc
 
 Completing a Folly promise/future can run continuations inline. Notifications and promise completion must not retain locks that those continuations can reacquire. Returning from the loader does not by itself establish that all cache locks have been released.
 
+An admission continuation can run inline on the thread promoting a load. It must not synchronously wait for a pin that needs that thread to make progress. For example, `PinInternal` can claim cell B and then promote cell A before it starts `RunLoad` for B. If A's resumed Translator calls `PinOneCellDirect` for B, it blocks the only caller that can start B. Use a suspending wait for independent work and avoid cyclic dependencies between loads.
+
 Asynchronous API contracts also matter:
 
 - `PinCells()` returns a ready future when a warmed, non-evictable Slot can skip pinning. Otherwise it retains the Slot and resolved IDs and defers pinning and loading until the future is driven. This lets an earlier request evict cells needed by a later, unconsumed future. A borrowed `OpContext` must outlive completion.

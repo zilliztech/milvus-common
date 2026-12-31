@@ -1204,6 +1204,7 @@ TEST_F(LoadAdmissionControllerAsyncTest, PromotionKeepsBatchFifoBehindExistingUr
         auto binding = load.Bind();
         auto first = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
         auto second = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low, {}, sequence);
+        auto last = budget_.AcquireAsync({0, 1}, LoadSchedulingPriority::Low);
         promotion->Promote();
         held.Release();
         ASSERT_TRUE(urgent.isReady());
@@ -1221,6 +1222,8 @@ TEST_F(LoadAdmissionControllerAsyncTest, PromotionKeepsBatchFifoBehindExistingUr
             ASSERT_TRUE(unsequenced.isReady());
             folly::coro::blockingWait(std::move(unsequenced)).Release();
         }
+        ASSERT_TRUE(last.isReady());
+        folly::coro::blockingWait(std::move(last)).Release();
     }
 }
 
