@@ -139,6 +139,8 @@ DList::UpdateLoadingOverheadGroup(const LoadingOverheadGroupHandle& group, Loadi
 folly::SemiFuture<LoadingResourceReservationResult>
 DList::ReserveLoadingResourceWithTimeout(const LoadingResourceUsage& usage, const LoadingOverheadConfig* config,
                                          std::chrono::milliseconds timeout, OpContext* ctx) {
+    // An exception during setup must destroy callbacks after releasing list_mtx_.
+    std::shared_ptr<WaitingRequest> waiting_request;
     // 1. Hold the lock until we have reserved resources or added this request to the queue.
     // This prevents the background worker from checking the queue before our request is in it.
     std::unique_lock<std::mutex> lock(list_mtx_);
@@ -146,11 +148,8 @@ DList::ReserveLoadingResourceWithTimeout(const LoadingResourceUsage& usage, cons
     // resources, so a concurrent release wakes the worker even if we have not queued the request yet.
     reservation_notifications_needed_ = true;
     // Before returning and unlocking, disable notifications if no requests are left waiting.
-    auto restore_notifications = folly::makeGuard([&] {
-        if (lock.owns_lock()) {
-            reservation_notifications_needed_ = !waiting_requests_map_.empty();
-        }
-    });
+    auto restore_notifications =
+        folly::makeGuard([&] { reservation_notifications_needed_ = !waiting_requests_map_.empty(); });
     TEST_SYNC_POINT("DList::Reserve:BeforeAttempt");
     // 2. Try to reserve now, evicting cached data if needed. The helper accounts for overhead
     // shared with other requests in the same Group. On failure, it undoes that overhead reservation.
@@ -185,9 +184,12 @@ DList::ReserveLoadingResourceWithTimeout(const LoadingResourceUsage& usage, cons
     auto [promise, future] = folly::makePromiseContract<LoadingResourceReservationResult>();
     uint64_t request_id = next_request_id_.fetch_add(1);
 
-    auto waiting_request = std::make_shared<WaitingRequest>(attempt.required_size, usage, config, deadline,
-                                                            std::move(promise), request_id);
-    enqueueWaitingRequest(waiting_request, timeout, ctx, lock);
+    waiting_request = std::make_shared<WaitingRequest>(attempt.required_size, usage, config, deadline,
+                                                       std::move(promise), request_id);
+    enqueueWaitingRequest(waiting_request, timeout, ctx);
+    restore_notifications.dismiss();
+    lock.unlock();
+    TEST_SYNC_POINT("DList::BatchPublished");
     return std::move(future);
 }
 
@@ -198,6 +200,8 @@ DList::ReserveLoadingResourceWithTimeout(const ResourceUsage& original_size, std
     // loading_resource_factor to avoid potential problems from bad resource estimation.
     const auto size = original_size * eviction_config_.loading_resource_factor;
 
+    // An exception during setup must destroy callbacks after releasing list_mtx_.
+    std::shared_ptr<WaitingRequest> waiting_request;
     // 1. Hold the lock until we have reserved resources or added this request to the queue.
     // This prevents the background worker from checking the queue before our request is in it.
     std::unique_lock<std::mutex> lock(list_mtx_);
@@ -205,11 +209,8 @@ DList::ReserveLoadingResourceWithTimeout(const ResourceUsage& original_size, std
     // resources, so a concurrent release wakes the worker even if we have not queued the request yet.
     reservation_notifications_needed_ = true;
     // Before returning and unlocking, disable notifications if no requests are left waiting.
-    auto restore_notifications = folly::makeGuard([&] {
-        if (lock.owns_lock()) {
-            reservation_notifications_needed_ = !waiting_requests_map_.empty();
-        }
-    });
+    auto restore_notifications =
+        folly::makeGuard([&] { reservation_notifications_needed_ = !waiting_requests_map_.empty(); });
     TEST_SYNC_POINT("DList::Reserve:BeforeAttempt");
     // 2. Fail without waiting if the request exceeds capacity. Otherwise try to reserve now,
     // evicting cached data if needed. On success, return a future that already contains true.
@@ -238,8 +239,11 @@ DList::ReserveLoadingResourceWithTimeout(const ResourceUsage& original_size, std
 
     uint64_t request_id = next_request_id_.fetch_add(1);
 
-    auto waiting_request = std::make_shared<WaitingRequest>(size, deadline, std::move(promise), request_id);
-    enqueueWaitingRequest(waiting_request, timeout, ctx, lock);
+    waiting_request = std::make_shared<WaitingRequest>(size, deadline, std::move(promise), request_id);
+    enqueueWaitingRequest(waiting_request, timeout, ctx);
+    restore_notifications.dismiss();
+    lock.unlock();
+    TEST_SYNC_POINT("DList::BatchPublished");
     return std::move(future);
 }
 
@@ -475,14 +479,11 @@ DList::backgroundLoop() {
             std::unique_lock lock(background_mtx_);
             if (!scanning && !restoring) {
                 background_cv_.wait_until(lock, next_eviction, [this, &retry_requested] {
-                    return stop_background_worker_ || waiting_requests_pending_ || promotions_pending_ ||
-                           retry_requested;
+                    return stop_background_worker_ || pending_retry_ != RetryReason::None || retry_requested;
                 });
-                // Several notifications need only one scan. Notifications received during a scan
-                // stay in waiting_requests_pending_ and cause another scan after the current one.
-                retry_requested |= waiting_requests_pending_;
-                waiting_requests_pending_ = false;
-                promotions_only = std::exchange(promotions_pending_, false);
+                const auto reason = std::exchange(pending_retry_, RetryReason::None);
+                retry_requested |= reason >= RetryReason::Cleanup;
+                promotions_only = reason == RetryReason::Promotion;
             }
             if (stop_background_worker_) {
                 break;
@@ -519,7 +520,10 @@ DList::backgroundLoop() {
             // waiters before making another admission decision across both sets.
             if (promotions_only && !restoring) {
                 std::lock_guard wake(background_mtx_);
-                retry_requested |= std::exchange(waiting_requests_pending_, false);
+                if (pending_retry_ == RetryReason::Capacity) {
+                    pending_retry_ = RetryReason::None;
+                    retry_requested = true;
+                }
                 if (retry_requested) {
                     scanning = false;
                     restoring = !deferred_requests.empty();
@@ -1028,20 +1032,20 @@ DList::RefundLoadedResource(const ResourceUsage& size) {
 }
 
 void
-DList::notifyWaitingRequests() {
+DList::notifyWaitingRequests(RetryReason reason) {
     if (!reservation_notifications_needed_) {
         return;
     }
     {
         std::lock_guard lock(background_mtx_);
-        waiting_requests_pending_ = true;
+        pending_retry_ = std::max(pending_retry_, reason);
     }
     background_cv_.notify_one();
 }
 
 void
 DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
-                             OpContext* ctx, std::unique_lock<std::mutex>& lock) {
+                             OpContext* ctx) {
     const auto batch = LoadingUnit::CurrentPromotion();
     // The admission controller can already see Urgent while this DList's
     // callback is pending. Join the existing group until it moves together.
@@ -1052,6 +1056,7 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
     auto& queue = queueFor(*request);
     const auto entry = queue.insert(request).first;
     auto rollback = folly::makeGuard([&] {
+        unlinkWaitingRequest(*request);
         waiting_requests_map_.erase(request_id);
         queue.erase(entry);
     });
@@ -1067,7 +1072,6 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
         request->batch = group_it->second;
         request->batch->requests.push_back(*request);
     }
-    rollback.dismiss();
     LOG_DEBUG("[MCL] Queued request {} size {} timeout {}ms", request_id, request->required_size.ToString(),
               timeout.count());
     // A pending callback must not keep DList alive; it exits if DList has been destroyed.
@@ -1128,7 +1132,13 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
         auto group = request->batch;
         // A late subscription may invoke the callback inline under list_mtx_.
         // In that case it only sets the flag and registration finishes the move.
-        TEST_SYNC_POINT("DList::BeforePromotionSubscription");
+#ifdef ENABLE_SYNCPOINT
+        bool fail = false;
+        TEST_SYNC_POINT_CALLBACK("DList::BeforePromotionSubscription", &fail);
+        if (fail) {
+            throw std::bad_alloc{};
+        }
+#endif
         group->callback.emplace(batch->token(), [weak_self, weak = std::weak_ptr(group)] {
             auto group = weak.lock();
             if (!group || !group->ready.test_and_set()) {
@@ -1145,9 +1155,8 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
         if (group->ready.test_and_set()) {
             promoteWaitingBatchLocked(*group);
         }
-        lock.unlock();
-        TEST_SYNC_POINT("DList::BatchPublished");
     }
+    rollback.dismiss();
 }
 
 void
@@ -1181,11 +1190,7 @@ DList::promoteWaitingBatchLocked(WaitingBatch& batch) {
     batch.requests.clear();
     waiting_batches_.erase(batch.promotion.get());
     if (moved) {
-        {
-            std::lock_guard wake(background_mtx_);
-            promotions_pending_ = true;
-        }
-        background_cv_.notify_one();
+        notifyWaitingRequests(RetryReason::Promotion);
     }
 }
 
@@ -1232,7 +1237,7 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         if (&queue == &waiting_queue_ && deferred_urgent_ && !checked_ordinary) {
             checked_ordinary = true;
             std::lock_guard wake(background_mtx_);
-            if (waiting_requests_pending_) {
+            if (pending_retry_ == RetryReason::Capacity) {
                 return false;  // Restore first. The pending notification starts a full scan.
             }
         }
@@ -1247,9 +1252,16 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
             waiting_requests_map_.erase(request.request_id);
             unlinkWaitingRequest(request);
             completion.SetResult(request, success, actual);
+            // The timeout callback can no longer find this blocker. Ordinary
+            // waiters were excluded from the partial scan and need a retry.
+            if (promotions_only && !success && !waiting_queue_.empty()) {
+                notifyWaitingRequests(RetryReason::Cleanup);
+            }
         };
 
-        if (std::chrono::steady_clock::now() > request_ptr_ref->deadline) {
+        auto now = std::chrono::steady_clock::now();
+        TEST_SYNC_POINT_CALLBACK("DList::BeforeDeadlineCheck", &now);
+        if (now > request_ptr_ref->deadline) {
             LOG_DEBUG("[MCL] Request {} expired during retry.", request_ptr_ref->request_id);
             retire(false);
             continue;
@@ -1338,7 +1350,7 @@ DList::failWaitingRequest(uint64_t request_id, const char* reason, std::vector<W
         promoted_queue_.erase(request);
     }
     completion.SetResult(*request, false);
-    notifyWaitingRequests();
+    notifyWaitingRequests(RetryReason::Cleanup);
 }
 
 void

@@ -660,7 +660,9 @@ Finite waiters retain the exact `steady_clock::now() + timeout` deadline. Indefi
 
 A promotion alone only retries newly urgent entries. DList transfers their existing tree nodes to a separate ordered set. Before each retry batch the worker checks the current urgent head. A newly queued urgent request can tighten the deadline bound even without a capacity change. On failure, the worker restores the entry to the regular urgent set. A promotion during a detached retry takes effect on reinsertion. At each batch boundary, a pending capacity change interrupts a promotion-only scan. The worker first restores detached entries. During a full scan, it considers both urgent sets together in deadline, size and request ID order before ordinary waiters. Before trying ordinary waiters in each batch, the worker checks for a capacity notification if any urgent entries were detached. A pending notification causes the worker to restore those entries and restart the full scan.
 
-Full scans follow changes to available capacity or a policy-derived requirement. Triggers include
+The worker coalesces notifications by reason. A capacity change takes precedence over cleanup, and cleanup takes precedence over promotion. Removing a blocker by timeout, cancellation or a failed promotion retry schedules a full scan for remaining waiters. Cleanup alone cannot make a detached request fit, so it leaves the current scan free to reach eligible ordinary waiters.
+
+Full scan triggers include
 
 - Group policy replacement;
 - Group unbind that lowers the cached maximum runtime-unit bound;
@@ -672,7 +674,7 @@ Full scans follow changes to available capacity or a policy-derived requirement.
 
 Physical memory pressure, a cell's refusal to release resources and node lock contention that prevents sufficient eviction can all clear without a cache notification. In these cases the worker retries the shared queue at the eviction interval (500 ms if nonpositive), even when background eviction is disabled. A retry that remains blocked for one of these reasons requests another periodic check.
 
-Cancellation and timeout remove queued reservations immediately under `list_mtx_`. The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head.
+If timeout, cancellation or promotion registration throws, the caller removes the request from the queue, request index and batch before unlocking. Cancellation and timeout remove queued reservations immediately under `list_mtx_`. The worker skips detached entries whose request IDs were removed while it was between batches. Retired waiters release their promotion subscriptions outside the lock before notifying callers, so a retry cannot accumulate old subscriptions behind a blocked head.
 
 ---
 

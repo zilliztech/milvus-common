@@ -309,10 +309,10 @@ class DList : public std::enable_shared_from_this<DList> {
     };
     using WaitingQueue = std::set<std::shared_ptr<WaitingRequest>, WaitingRequestComparator>;
 
-    // May release list_mtx_ to subscribe to inline promotion notifications.
+    // Caller holds list_mtx_ through registration and publication.
     void
     enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
-                          OpContext* ctx, std::unique_lock<std::mutex>& lock);
+                          OpContext* ctx);
 
     void
     promoteWaitingBatchLocked(WaitingBatch& batch);
@@ -362,9 +362,13 @@ class DList : public std::enable_shared_from_this<DList> {
     tryEvict(const ResourceUsage& expected_eviction, const ResourceUsage& min_eviction,
              const bool evict_expired_items = false);
 
+    // A stronger reason subsumes weaker ones. Only capacity changes can
+    // make a previously attempted, detached reservation fit.
+    enum class RetryReason { None, Promotion, Cleanup, Capacity };
+
     // Coalesce retry notifications without taking list_mtx_; safe while holding it or node locks.
     void
-    notifyWaitingRequests();
+    notifyWaitingRequests(RetryReason reason = RetryReason::Capacity);
 
     // Process at most one batch under list_mtx_. Deferred peers stay owned by the background
     // loop across batches so a blocked queue prefix cannot starve later equal-deadline requests.
@@ -434,8 +438,7 @@ class DList : public std::enable_shared_from_this<DList> {
     std::mutex background_mtx_;
     std::condition_variable background_cv_;
     bool stop_background_worker_{false};
-    bool waiting_requests_pending_{false};  // Protected by background_mtx_.
-    bool promotions_pending_{false};        // Protected by background_mtx_.
+    RetryReason pending_retry_{RetryReason::None};  // Protected by background_mtx_.
 
     // Waiting queue for timeout-based memory reservation
     WaitingQueue waiting_queue_;

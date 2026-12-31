@@ -246,6 +246,108 @@ TEST_F(LoadPromotionTest, PromotionPublishesAllReservationsBeforeRetry) {
     list->ReleaseLoadingResource({400, 0});
 }
 
+TEST_F(LoadPromotionTest, FailedSubscriptionRollsBackWaiterAndBatch) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    internal::LoadingUnit load(&low);
+    auto promotion = load.Claim();
+    auto binding = load.Bind();
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::BeforePromotionSubscription", [](void* fail) { *static_cast<bool*>(fail) = true; });
+    sync->EnableProcessing();
+    EXPECT_THROW(list->ReserveLoadingResourceWithTimeout({200, 0}, 5s, &low), std::bad_alloc);
+    EXPECT_EQ(internal::DListTestFriend::get_waiting_request_count(*list), 0);
+    EXPECT_EQ(internal::DListTestFriend::waiting_queue_size(*list), 0);
+    sync->Reset();
+    auto retry = list->ReserveLoadingResourceWithTimeout({200, 0}, 10s).via(&executor);
+    promotion->Promote();
+    list->ReleaseLoadingResource({200, 0});
+    EXPECT_TRUE(retry.wait(1s).isReady());
+    list->ReleaseLoadingResource({800, 0});
+    EXPECT_TRUE(std::move(retry).get());
+    list->ReleaseLoadingResource({200, 0});
+    EXPECT_EQ(internal::DListTestFriend::get_loading_memory(*list), ResourceUsage{});
+}
+
+TEST_F(LoadPromotionTest, ExpiredPromotionWakesOrdinaryWaiter) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    auto tail = list->ReserveLoadingResourceWithTimeout({500, 0}, -1ms).via(&executor);
+    internal::LoadingUnit load(&low);
+    auto promotion = load.Claim();
+    auto binding = load.Bind();
+    auto head = list->ReserveLoadingResourceWithTimeout({800, 0}, 30s);
+    const auto worker = internal::DListTestFriend::background_thread_id(*list);
+    bool promoted = false;
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::WaitingBatchComplete", [&](void* more) {
+        if (std::this_thread::get_id() == worker && !*static_cast<bool*>(more) && !promoted) {
+            promoted = true;
+            promotion->Promote();
+        }
+    });
+    sync->SetCallBack("DList::BeforeDeadlineCheck", [&](void* now) {
+        if (std::this_thread::get_id() == worker && promoted) {
+            *static_cast<std::chrono::steady_clock::time_point*>(now) += 1min;
+        }
+    });
+    sync->EnableProcessing();
+    list->ReleaseLoadingResource({500, 0});
+    EXPECT_FALSE(std::move(head).get(2s));
+    EXPECT_TRUE(tail.wait(1s).isReady());
+    list->ReleaseLoadingResource({500, 0});
+    EXPECT_TRUE(std::move(tail).get());
+    list->ReleaseLoadingResource({500, 0});
+}
+
+TEST_F(LoadPromotionTest, CancellationDoesNotRestartUrgentRetries) {
+    const ResourceUsage limit{1000, 1};
+    auto queue = std::make_shared<internal::DList>(true, limit, limit, limit, EvictionConfig{0, false, 600});
+    ASSERT_TRUE(queue->ReserveLoadingResourceWithTimeout(limit, 0ms).get());
+    std::vector<folly::SemiFuture<bool>> files;
+    files.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        files.push_back(queue->ReserveLoadingResourceWithTimeout({0, 1}, -1ms, &search));
+    }
+    auto ordinary = queue->ReserveLoadingResourceWithTimeout({500, 0}, -1ms).via(&executor);
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    auto other = queue->ReserveLoadingResourceWithTimeout({800, 0}, -1ms, &ctx);
+    const auto worker = internal::DListTestFriend::background_thread_id(*queue);
+    int attempts = 0;
+    std::promise<int> first_success;
+    bool done = false;
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::ReserveResourceInternal", [&](void*) {
+        if (std::this_thread::get_id() == worker) {
+            ++attempts;
+        }
+    });
+    sync->SetCallBack("DList::WaitingBatchComplete", [&](void*) {
+        if (std::this_thread::get_id() != worker || done) {
+            return;
+        }
+        if (!cancel.isCancellationRequested()) {
+            cancel.requestCancellation();
+            EXPECT_FALSE(std::move(other).get(2s));
+        } else if (internal::DListTestFriend::get_loading_memory(*queue) == limit) {
+            done = true;
+            first_success.set_value(attempts);
+        }
+    });
+    sync->EnableProcessing();
+    queue->ReleaseLoadingResource({500, 0});
+    auto count = first_success.get_future();
+    ASSERT_EQ(count.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(count.get(), 65);
+    EXPECT_TRUE(std::move(ordinary).get());
+    queue->ReleaseLoadingResource(limit);
+}
+
 TEST_F(LoadPromotionTest, PublishedReservationIsAlreadySubscribed) {
     for (bool inline_promotion : {false, true}) {
         ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
