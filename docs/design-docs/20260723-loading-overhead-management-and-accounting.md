@@ -633,10 +633,12 @@ private overhead
 shared overhead
 copied LoadingOverheadConfig
 last computed scaled requirement
-deadline and cancellation state
+deadline, urgency, promotion subscription and cancellation state
 ```
 
 The failed initial attempt has already rolled back Group state. On every retry, DList recomputes the Group transition using the latest policy, active demand, binding set, and booked amount.
+
+An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. DList keeps separate ordered sets for urgent and ordinary waiters. Within each set, earlier deadlines come first, followed by smaller estimated size and then request ID. A promotion transfers the existing entry under `list_mtx_` without changing the deadline or reserving any resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
 
 ### 9.1 Requirement Changes
 
@@ -648,16 +650,17 @@ During processing:
 - a permanently impossible request whose policy-independent minimum exceeds DList capacity fails immediately;
 - aggregate-demand overflow discovered during retry fails only that waiter and does not unwind the outer DList transition;
 - a capacity-blocked request is reinserted with its refreshed requirement;
-- peers with exactly the same deadline are also examined so a blocked stale or newly larger top request cannot hide another request that already fits.
+- DList tries urgent requests first. After a failed capacity check it can still try requests with the same or an earlier deadline, including ordinary requests that would have been eligible before promotion.
 
-The size key is best-effort for Group-aware waiters. If a stale heap top still fits under current Group state, DList admits it without first refreshing and rebuilding all equal-deadline peers. Strict current-size ordering is intentionally not guaranteed because every admission can change shared Group state and require another O(N) refresh.
+The size key is best-effort for Group-aware waiters. If a stale queue head still fits under current Group state, DList admits it without first refreshing and rebuilding all equal-deadline peers. Strict current-size ordering is intentionally not guaranteed because every admission can change shared Group state and require another O(N) refresh.
 
-Finite waiters retain the exact `steady_clock::now() + timeout` deadline. They are scanned together only when those deadlines are exactly equal. Indefinite waiters use `time_point::max()`, so they share one equal-deadline scan set. Scanning that set is an intentional correctness trade-off that prevents a blocked stale top waiter from hiding another indefinite waiter that already fits.
+Finite waiters retain the exact `steady_clock::now() + timeout` deadline. Indefinite waiters use `time_point::max()`. Scanning equal-deadline peers prevents a blocked stale head from hiding another waiter that fits. A failure at an earlier deadline tightens the deadline bound for the rest of that scan.
 
 ### 9.2 Reprocessing Triggers
 
-Waiters are reprocessed after events that can change either available capacity or a policy-derived requirement, including:
+Waiters are reprocessed after changes to retry order, available capacity or a policy-derived requirement. Triggers include
 
+- promotion of a pending cache load,
 - Group policy replacement;
 - Group unbind that lowers the cached maximum runtime-unit bound;
 - loading-resource Release;
@@ -734,6 +737,8 @@ Use `AcquireAsync(request, ctx)` when the operation context supplies the schedul
 Callers with a configured fallback priority or a separate cancellation token can pass the result of `ResolvePriority` to `AcquireAsync(request, priority, token, sequence_id)`. The token defaults to an empty token and the sequence ID defaults to `0`.
 
 Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Assign enum values to the optional runtime priority. The four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
+
+During a CacheSlot load, the controller checks the batch promotion signal for both explicit and context-based admission. A pending blocking or asynchronous request moves to the Urgent queue under the controller lock. It keeps its original sequence ID and wait start time, joining the tail of equal-sequence Urgent waiters. The controller rechecks admission after moving the entry and notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
@@ -865,7 +870,7 @@ Policy replacement intentionally does not maintain `Q == T` at every instant. Th
 - policy updates reprocess waiters;
 - policy-dependent requirements above capacity remain queued when their policy-independent minimum can fit;
 - lowering a Group bound during Unbind wakes waiters;
-- growing waiter requirements are reheaped;
+- growing waiter requirements are reordered;
 - shrinking non-top indefinite waiters with the same deadline are reconsidered;
 - aggregate overflow during retry fails one waiter without losing deferred peers;
 - binding changes serialize with admission transactions;

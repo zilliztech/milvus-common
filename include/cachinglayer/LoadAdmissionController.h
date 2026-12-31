@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "common/LoadSchedulingPriority.h"
 #include "folly/CancellationToken.h"
@@ -82,6 +83,8 @@ class LoadAdmissionLease {
 // followed by unsequenced requests. Empty classes forfeit their remaining quota.
 // If the head cannot fit, its class keeps the turn. An earlier sequence in that
 // class can still use the turn, so individual requests may starve.
+// An urgent cache join promotes pending and subsequent admissions in the same
+// Folly load context, preserving sequence, wait start and cancellation.
 // Waiters reserve neither resource.
 // A weighted request above the total slot capacity waits for a capacity increase
 // or cancellation; callers must size requests to permit progress.
@@ -186,6 +189,7 @@ class LoadAdmissionController {
         LoadAdmissionRequest request;
         folly::coro::Promise<LoadAdmissionLease> promise;
         std::unique_ptr<folly::CancellationCallback> cancellation_callback;
+        std::optional<folly::CancellationCallback> promotion_callback;
         State state{State::Pending};
         bool is_blocking_waiter{false};
         // The terminal-state winner posts once, even if wait has not started.
@@ -193,7 +197,7 @@ class LoadAdmissionController {
         // Queue membership and this iterator are protected by mu_.
         PendingQueue* queue{nullptr};
         PendingQueue::iterator queue_position{};
-        // Initialized only on enqueue, then immutable until resolution.
+        // Keep the original enqueue time across priority changes.
         Clock::time_point queued_at{};
         LoadSchedulingPriority priority{LoadSchedulingPriority::High};
     };
@@ -259,6 +263,12 @@ class LoadAdmissionController {
     // state. Histogram updates must run outside mu_.
     static void
     ObserveQueueWait(const PendingAdmission& pending, Clock::time_point finished_at);
+
+    void
+    RegisterPromotion(const std::shared_ptr<PendingAdmission>& pending, const folly::CancellationToken& promotion);
+
+    void
+    PromotePending(const std::shared_ptr<PendingAdmission>& pending);
 
     // Cancels a pending waiter and then admits any newly unblocked work.
     void

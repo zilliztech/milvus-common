@@ -20,6 +20,7 @@
 #include <memory>
 #include <variant>
 
+#include "cachinglayer/LoadingUnit.h"
 #include "cachinglayer/Utils.h"
 #include "common/EasyAssert.h"
 
@@ -65,6 +66,10 @@ class ListNode {
     // gets true and must complete the shared promise with mark_loaded() or set_error().
     std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
     pin();
+
+    // Share one unit across cells claimed together. An urgent join promotes the owner's resource waits.
+    std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>>
+    pin(LoadingUnit& load);
 
     const ResourceUsage&
     loaded_size() const;
@@ -121,7 +126,7 @@ class ListNode {
     template <typename Fn>
     void
     mark_loaded(Fn&& cb, bool requesting_thread) {
-        std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
+        std::unique_ptr<LoadingPromise> promise;
         bool made_evictable = false;
         {
             std::unique_lock<std::shared_mutex> lock(mtx_);
@@ -153,7 +158,7 @@ class ListNode {
             notify_waiting_requests();
         }
         if (promise) {
-            promise->setValue(folly::Unit());
+            promise->result.setValue(folly::Unit());
         }
     }
 
@@ -203,7 +208,13 @@ class ListNode {
     ListNode* next_ = nullptr;
     std::atomic<int> pin_count_{0};
 
-    std::unique_ptr<folly::SharedPromise<folly::Unit>> load_promise_{nullptr};
+    struct LoadingPromise {
+        explicit LoadingPromise(LoadingUnit& load) : promotion(load.Claim()) {
+        }
+        folly::SharedPromise<folly::Unit> result;
+        folly::CancellationSource promotion;
+    };
+    std::unique_ptr<LoadingPromise> load_promise_;
     bool evictable_{false};
 };
 

@@ -24,6 +24,7 @@
 
 #include "cachinglayer/LoadAdmissionMetrics.h"
 #include "cachinglayer/LoadOverheadController.h"
+#include "cachinglayer/LoadingUnit.h"
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "folly/OperationCancelled.h"
@@ -33,6 +34,11 @@
 namespace milvus::cachinglayer {
 
 namespace {
+
+LoadSchedulingPriority
+EffectivePriority(LoadSchedulingPriority priority, const folly::CancellationToken& promotion) {
+    return promotion.isCancellationRequested() ? LoadSchedulingPriority::Urgent : priority;
+}
 
 bool
 UpdateLoadOverheadControllers(const size_t slots) {
@@ -114,13 +120,14 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
         sequence_id = std::numeric_limits<uint64_t>::max();
     }
     auto [promise, future] = folly::coro::makePromiseContract<LoadAdmissionLease>();
+    const auto promotion = internal::LoadingUnit::CurrentPromotion();
     PendingResolution resolution;
     bool admitted = false;
     bool cancelled = false;
     {
         std::lock_guard lock(mu_);
         cancelled = cancellation_token.isCancellationRequested();
-        if (!cancelled && CanAdmitImmediatelyLocked(priority, request, sequence_id)) {
+        if (!cancelled && CanAdmitImmediatelyLocked(EffectivePriority(priority, promotion), request, sequence_id)) {
             ReserveLocked(request);
             resolution = TakeAdmittedLocked();
             admitted = true;
@@ -155,17 +162,20 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
             });
     }
 
+    RegisterPromotion(pending, promotion);
     {
         std::lock_guard lock(mu_);
         if (pending->state != PendingAdmission::State::Cancelled) {
             // Capacity, queue order and cancellation may have changed while
             // the waiter and callback were being prepared outside the lock.
-            if (CanAdmitImmediatelyLocked(priority, request, sequence_id)) {
+            // A promotion callback may already have run before enqueue.
+            const auto current = EffectivePriority(priority, promotion);
+            if (CanAdmitImmediatelyLocked(current, request, sequence_id)) {
                 MarkAdmittedLocked(*pending);
                 resolution = TakeAdmittedLocked();
                 admitted = true;
             } else {
-                EnqueuePendingLocked(prepared, priority);
+                EnqueuePendingLocked(prepared, current);
             }
         }
     }
@@ -186,6 +196,7 @@ LoadAdmissionController::Acquire(const LoadAdmissionRequest request, const LoadS
 bool
 LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const LoadSchedulingPriority priority,
                                       const folly::CancellationToken& cancellation_token) {
+    const auto promotion = internal::LoadingUnit::CurrentPromotion();
     PendingResolution resolution;
     bool admitted = false;
     {
@@ -193,7 +204,7 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
         if (cancellation_token.isCancellationRequested()) {
             return false;
         }
-        if (CanAdmitImmediatelyLocked(priority, request)) {
+        if (CanAdmitImmediatelyLocked(EffectivePriority(priority, promotion), request)) {
             ReserveLocked(request);
             resolution = TakeAdmittedLocked();
             admitted = true;
@@ -219,15 +230,18 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
             });
     }
 
+    RegisterPromotion(pending, promotion);
     {
         std::lock_guard lock(mu_);
         if (pending->state != PendingAdmission::State::Cancelled) {
-            if (CanAdmitImmediatelyLocked(priority, request)) {
+            // A promotion callback may already have run before enqueue.
+            const auto current = EffectivePriority(priority, promotion);
+            if (CanAdmitImmediatelyLocked(current, request)) {
                 MarkAdmittedLocked(*pending);
                 resolution = TakeAdmittedLocked();
                 admitted = true;
             } else {
-                EnqueuePendingLocked(prepared, priority);
+                EnqueuePendingLocked(prepared, current);
             }
         }
     }
@@ -245,7 +259,8 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
 }
 
 bool
-LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, const LoadSchedulingPriority priority) {
+LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, LoadSchedulingPriority priority) {
+    priority = EffectivePriority(priority, internal::LoadingUnit::CurrentPromotion());
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
@@ -610,6 +625,35 @@ LoadAdmissionController::ObserveQueueWait(const PendingAdmission& pending, const
                              : (admitted ? internal_load_admission_queue_wait_seconds_low_admitted
                                          : internal_load_admission_queue_wait_seconds_low_cancelled);
     histogram.Observe(std::chrono::duration<double>(finished_at - pending.queued_at).count());
+}
+
+void
+LoadAdmissionController::RegisterPromotion(const std::shared_ptr<PendingAdmission>& pending,
+                                           const folly::CancellationToken& promotion) {
+    if (promotion.canBeCancelled() && !promotion.isCancellationRequested()) {
+        pending->promotion_callback.emplace(promotion, [this, weak = std::weak_ptr(pending)] {
+            if (auto waiter = weak.lock()) {
+                PromotePending(waiter);
+            }
+        });
+    }
+}
+
+void
+LoadAdmissionController::PromotePending(const std::shared_ptr<PendingAdmission>& pending) {
+    PendingResolution resolution;
+    {
+        std::lock_guard lock(mu_);
+        if (!pending->queue || pending->priority == LoadSchedulingPriority::Urgent) {
+            return;
+        }
+        auto& urgent = pending_[static_cast<size_t>(LoadSchedulingPriority::Urgent)];
+        pending->queue_position = urgent.insert(pending->queue->extract(pending->queue_position));
+        pending->queue = &urgent;
+        pending->priority = LoadSchedulingPriority::Urgent;
+        resolution = TakeAdmittedLocked();
+    }
+    ResolvePending(std::move(resolution));
 }
 
 void

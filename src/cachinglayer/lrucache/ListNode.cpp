@@ -12,6 +12,7 @@
 
 #include <fmt/format.h>
 #include <folly/ExceptionWrapper.h>
+#include <folly/ScopeGuard.h>
 #include <folly/futures/Future.h>
 #include <folly/futures/SharedPromise.h>
 
@@ -26,6 +27,8 @@
 #include "log/Log.h"
 
 namespace milvus::cachinglayer::internal {
+
+const folly::RequestToken LoadingUnit::key_("milvus.common.load_promotion");
 
 ListNode::NodePin::NodePin(ListNode* node) : node_(node) {
     // The node increments pin_count_ before constructing a pin.
@@ -111,8 +114,21 @@ ListNode::is_loaded_or_cached() const {
 
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin() {
+    LoadingUnit load(nullptr);
+    return pin(load);
+}
+
+std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
+ListNode::pin(LoadingUnit& load) {
+    // Promotion may resume a waiter inline. Never signal under the node lock.
+    auto promotion = folly::CancellationSource::invalid();
+    auto promote = folly::makeGuard([&] {
+        if (promotion.canBeCancelled()) {
+            promotion.requestCancellation();
+        }
+    });
     // must be called with lock acquired, and state must not be NOT_LOADED.
-    auto read_op = [this]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
+    auto read_op = [&]() -> std::pair<bool, std::variant<NodePin, folly::SemiFuture<NodePin>>> {
         switch (state_) {
             case State::CACHED:
             case State::LOADED: {
@@ -125,8 +141,11 @@ ListNode::pin() {
             case State::LOADING: {
                 // Pin now to avoid taking the lock again in deferValue.
                 pin_count_.fetch_add(1);
+                if (load.urgent()) {
+                    promotion = load_promise_->promotion;
+                }
                 auto p = NodePin(this);
-                return std::make_pair(false, load_promise_->getSemiFuture().deferValue(
+                return std::make_pair(false, load_promise_->result.getSemiFuture().deferValue(
                                                  [p = std::move(p)](auto&&) mutable { return std::move(p); }));
             }
             default:
@@ -148,19 +167,19 @@ ListNode::pin() {
     }
 
     // need to load. state_ == State::NOT_LOADED
-    load_promise_ = std::make_unique<folly::SharedPromise<folly::Unit>>();
+    load_promise_ = std::make_unique<LoadingPromise>(load);
     state_ = State::LOADING;
 
     // pin the cell now so that we can avoid taking the lock again in deferValue.
     pin_count_.fetch_add(1);
     auto p = NodePin(this);
-    return std::make_pair(
-        true, load_promise_->getSemiFuture().deferValue([p = std::move(p)](auto&&) mutable { return std::move(p); }));
+    return std::make_pair(true, load_promise_->result.getSemiFuture().deferValue(
+                                    [p = std::move(p)](auto&&) mutable { return std::move(p); }));
 }
 
 void
 ListNode::set_error(folly::exception_wrapper error) {
-    std::unique_ptr<folly::SharedPromise<folly::Unit>> promise = nullptr;
+    std::unique_ptr<LoadingPromise> promise;
     {
         std::unique_lock<std::shared_mutex> lock(mtx_);
         switch (state_) {
@@ -185,7 +204,7 @@ ListNode::set_error(folly::exception_wrapper error) {
     // setException may call continuation of bound futures inline, and those continuation may also need to acquire the
     // lock, which may cause deadlock. So we release the lock before calling setException.
     if (promise) {
-        promise->setException(std::move(error));
+        promise->result.setException(std::move(error));
     }
 }
 
@@ -276,7 +295,7 @@ ListNode::mark_unload(std::function<void()> cb) {
                 // Wrap a typed SegcoreError (internal invariant, not a
                 // cancellation): a bare runtime_error rethrown from this
                 // promise cannot be recognized at the cgo boundary.
-                promise->setException(folly::exception_wrapper(milvus::SegcoreError(
+                promise->result.setException(folly::exception_wrapper(milvus::SegcoreError(
                     milvus::ErrorCode::UnexpectedError, "ListNode destroyed while loading, this should not happen")));
             }
             break;

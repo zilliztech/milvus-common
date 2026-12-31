@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "cachinglayer/LoadingOverhead.h"
+#include "cachinglayer/LoadingUnit.h"
 #include "cachinglayer/Metrics.h"
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
@@ -221,7 +222,8 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
         // A failed storage lookup must not leave an unfulfilled load claim.
         const auto cell_storage_bytes = translator_->cells_storage_bytes({cid});
-        auto [need_load, result] = cells_[cid]->pin();
+        internal::LoadingUnit load(ctx);
+        auto [need_load, result] = cells_[cid]->pin(load);
         if (need_load) {
             monitor::cache_cell_access_miss_bytes_total(cell_data_type_, storage_type_).Increment(cell_storage_bytes);
         } else {
@@ -238,7 +240,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
             auto pin_future = std::get<folly::SemiFuture<internal::ListNode::NodePin>>(std::move(result));
             if (need_load) {
                 try {
-                    folly::coro::blockingWait(RunLoad(ctx, {cid}, loading_timeout_));
+                    folly::coro::blockingWait(RunLoad(ctx, {cid}, loading_timeout_, load));
                 } catch (...) {
                     monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
                     cells_[cid]->set_error(folly::exception_wrapper(std::current_exception()));
@@ -446,8 +448,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         }
 
         double hit_bytes = 0;
+        internal::LoadingUnit load(ctx);
         for (const auto& cid : cids) {
-            auto [need_load, result] = cells_[cid]->pin();
+            auto [need_load, result] = cells_[cid]->pin(load);
             if (std::holds_alternative<internal::ListNode::NodePin>(result)) {
                 all_pins.push_back(std::get<internal::ListNode::NodePin>(std::move(result)));
             } else {
@@ -469,7 +472,7 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
         if (!need_load_cids.empty()) {
             // The claim owner also handles failures while allocating the load task.
             try {
-                co_await RunLoad(ctx, need_load_cids, timeout);
+                co_await RunLoad(ctx, need_load_cids, timeout, load);
             } catch (...) {
                 auto error = folly::exception_wrapper(std::current_exception());
                 monitor::cache_load_event_fail_total(cell_data_type_, storage_type_).Increment();
@@ -544,7 +547,9 @@ class CacheSlot final : public std::enable_shared_from_this<CacheSlot<CellT>> {
 
     // Retain the reservation until the translator completes; the caller publishes errors.
     folly::coro::Task<void>
-    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout) {
+    RunLoad(OpContext* ctx, const std::unordered_set<cid_t>& cids, std::chrono::milliseconds timeout,
+            const internal::LoadingUnit& load) {
+        auto scope = load.Bind();
         auto start = std::chrono::steady_clock::now();
 
         std::vector<cid_t> loading_cids(cids.begin(), cids.end());

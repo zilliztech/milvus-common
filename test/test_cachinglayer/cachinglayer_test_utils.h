@@ -35,7 +35,7 @@ class DListTestFriend {
     static size_t
     waiting_queue_size(const DList& dlist) {
         std::lock_guard lock(dlist.list_mtx_);
-        return dlist.waiting_queue_.size();
+        return dlist.waiting_queue_.size() + dlist.urgent_queue_.size();
     }
 
     static size_t
