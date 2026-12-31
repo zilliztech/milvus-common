@@ -36,8 +36,8 @@ namespace milvus::cachinglayer {
 namespace {
 
 LoadSchedulingPriority
-EffectivePriority(LoadSchedulingPriority priority, const folly::CancellationToken& promotion) {
-    return promotion.isCancellationRequested() ? LoadSchedulingPriority::Urgent : priority;
+EffectivePriority(LoadSchedulingPriority priority, const std::shared_ptr<internal::LoadPromotion>& promotion) {
+    return promotion && promotion->urgent() ? LoadSchedulingPriority::Urgent : priority;
 }
 
 bool
@@ -162,28 +162,7 @@ LoadAdmissionController::AcquireAsync(const LoadAdmissionRequest request, const 
             });
     }
 
-    RegisterPromotion(pending, promotion);
-    {
-        std::lock_guard lock(mu_);
-        if (pending->state != PendingAdmission::State::Cancelled) {
-            // Capacity, queue order and cancellation may have changed while
-            // the waiter and callback were being prepared outside the lock.
-            // A promotion callback may already have run before enqueue.
-            const auto current = EffectivePriority(priority, promotion);
-            if (CanAdmitImmediatelyLocked(current, request, sequence_id)) {
-                MarkAdmittedLocked(*pending);
-                resolution = TakeAdmittedLocked();
-                admitted = true;
-            } else {
-                EnqueuePendingLocked(prepared, current);
-            }
-        }
-    }
-
-    if (admitted) {
-        FulfillAdmission(std::move(pending));
-        ResolvePending(std::move(resolution));
-    }
+    SubmitPending(prepared, priority, promotion);
     return std::move(future);
 }
 
@@ -230,26 +209,7 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
             });
     }
 
-    RegisterPromotion(pending, promotion);
-    {
-        std::lock_guard lock(mu_);
-        if (pending->state != PendingAdmission::State::Cancelled) {
-            // A promotion callback may already have run before enqueue.
-            const auto current = EffectivePriority(priority, promotion);
-            if (CanAdmitImmediatelyLocked(current, request)) {
-                MarkAdmittedLocked(*pending);
-                resolution = TakeAdmittedLocked();
-                admitted = true;
-            } else {
-                EnqueuePendingLocked(prepared, current);
-            }
-        }
-    }
-
-    if (admitted) {
-        FulfillAdmission(pending);
-        ResolvePending(std::move(resolution));
-    }
+    SubmitPending(prepared, priority, promotion);
     // Always pair the terminal-state winner's post with one wait, including
     // cancellation during callback construction and admission before wait.
     pending->ready.wait();
@@ -260,11 +220,11 @@ LoadAdmissionController::AcquireUntil(const LoadAdmissionRequest request, const 
 
 bool
 LoadAdmissionController::TryAcquire(const LoadAdmissionRequest request, LoadSchedulingPriority priority) {
-    priority = EffectivePriority(priority, internal::LoadingUnit::CurrentPromotion());
+    const auto promotion = internal::LoadingUnit::CurrentPromotion();
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
-        if (!CanAdmitImmediatelyLocked(priority, request)) {
+        if (!CanAdmitImmediatelyLocked(EffectivePriority(priority, promotion), request)) {
             return false;
         }
         ReserveLocked(request);
@@ -415,6 +375,7 @@ LoadAdmissionController::SetSchedulingWeights(std::array<size_t, 3> weights) {
     weights_ = urgent != 0 && high != 0 && low != 0 ? std::array{high, low, urgent} : kDefaultWeights;
     next_priority_ = LoadSchedulingPriority::Urgent;
     remaining_ = weights_.back();
+    transferred_head_ = nullptr;
 }
 
 void
@@ -502,6 +463,9 @@ LoadAdmissionController::ResetRoundIfIdleLocked() {
 
 size_t
 LoadAdmissionController::SelectPriorityLocked(size_t candidate) {
+    if (transferred_head_) {
+        return static_cast<size_t>(LoadSchedulingPriority::Urgent);
+    }
     auto index = static_cast<size_t>(next_priority_);
     for (size_t i = 0; i < pending_.size() + 1; ++i) {
         if (remaining_ != 0 && (!pending_[index].empty() || index == candidate)) {
@@ -528,20 +492,45 @@ LoadAdmissionController::CanAdmitImmediatelyLocked(const LoadSchedulingPriority 
     if (SelectPriorityLocked(index) != index || (!queue.empty() && queue.begin()->first <= sequence_id)) {
         return false;
     }
-    --remaining_;
+    ConsumeTurnLocked();
     return true;
 }
 
 void
-LoadAdmissionController::EnqueuePendingLocked(PendingQueue& prepared, const LoadSchedulingPriority priority) {
-    auto& queue = pending_[static_cast<size_t>(priority)];
+LoadAdmissionController::ConsumeTurnLocked() {
+    transferred_head_ = nullptr;
+    --remaining_;
+}
+
+void
+LoadAdmissionController::SubmitPending(PendingQueue& prepared, LoadSchedulingPriority priority,
+                                       const std::shared_ptr<internal::LoadPromotion>& batch) {
     const auto position = prepared.begin();
-    const auto pending = position->second;
-    pending->queued_at = Clock::now();
-    pending->priority = priority;
-    const auto inserted = queue.insert(prepared.extract(position));
-    pending->queue = &queue;
-    pending->queue_position = inserted;
+    auto pending = position->second;
+    PendingResolution resolution;
+    {
+        std::lock_guard lock(mu_);
+        if (pending->state == PendingAdmission::State::Cancelled) {
+            return;
+        }
+        priority = EffectivePriority(priority, batch);
+        if (!CanAdmitImmediatelyLocked(priority, pending->request, position->first)) {
+            auto& queue = pending_[static_cast<size_t>(priority)];
+            pending->queued_at = Clock::now();
+            pending->priority = priority;
+            pending->queue = &queue;
+            pending->queue_position = queue.insert(prepared.extract(position));
+            if (batch && priority != LoadSchedulingPriority::Urgent) {
+                pending->batch = batch;
+                batch->waiters_.push_back(*pending);
+            }
+            return;
+        }
+        MarkAdmittedLocked(*pending);
+        resolution = TakeAdmittedLocked();
+    }
+    FulfillAdmission(std::move(pending));
+    ResolvePending(std::move(resolution));
 }
 
 void
@@ -577,7 +566,8 @@ LoadAdmissionController::TakeAdmittedLocked() {
         if (!CanAcquireCapacityLocked(pending.request)) {
             break;
         }
-        --remaining_;
+        ConsumeTurnLocked();
+        pending.batch_hook.unlink();
         pending.queue = nullptr;
         MarkAdmittedLocked(pending);
         auto node = queue.extract(queue.begin());
@@ -628,31 +618,32 @@ LoadAdmissionController::ObserveQueueWait(const PendingAdmission& pending, const
 }
 
 void
-LoadAdmissionController::RegisterPromotion(const std::shared_ptr<PendingAdmission>& pending,
-                                           const folly::CancellationToken& promotion) {
-    if (promotion.canBeCancelled() && !promotion.isCancellationRequested()) {
-        pending->promotion_callback.emplace(promotion, [this, weak = std::weak_ptr(pending)] {
-            if (auto waiter = weak.lock()) {
-                PromotePending(waiter);
-            }
-        });
-    }
-}
-
-void
-LoadAdmissionController::PromotePending(const std::shared_ptr<PendingAdmission>& pending) {
+LoadAdmissionController::PromotePending(internal::LoadPromotion& batch) {
     PendingResolution resolution;
     {
         std::lock_guard lock(mu_);
-        if (!pending->queue || pending->priority == LoadSchedulingPriority::Urgent) {
+        if (batch.urgent()) {
             return;
         }
-        auto& urgent = pending_[static_cast<size_t>(LoadSchedulingPriority::Urgent)];
-        pending->queue_position = urgent.insert(pending->queue->extract(pending->queue_position));
-        pending->queue = &urgent;
-        pending->priority = LoadSchedulingPriority::Urgent;
-        resolution = TakeAdmittedLocked();
+        batch.urgent_.store(true, std::memory_order_relaxed);
+        if (!batch.waiters_.empty()) {
+            auto& urgent = pending_[static_cast<size_t>(LoadSchedulingPriority::Urgent)];
+            auto& selected = pending_[static_cast<size_t>(next_priority_)];
+            // Move all ties in submission order before any of them can take capacity.
+            for (auto& waiter : batch.waiters_) {
+                if (!transferred_head_ && remaining_ && waiter.queue == &selected &&
+                    waiter.queue_position == selected.begin()) {
+                    transferred_head_ = &waiter;
+                }
+                waiter.queue_position = urgent.insert(waiter.queue->extract(waiter.queue_position));
+                waiter.queue = &urgent;
+                waiter.priority = LoadSchedulingPriority::Urgent;
+            }
+            batch.waiters_.clear();
+            resolution = TakeAdmittedLocked();
+        }
     }
+    batch.signal_.requestCancellation();
     ResolvePending(std::move(resolution));
 }
 
@@ -668,6 +659,10 @@ LoadAdmissionController::CancelPending(std::shared_ptr<PendingAdmission> pending
             pending->state = PendingAdmission::State::Cancelled;
             if (pending->queue != nullptr) {
                 cancelled_at = Clock::now();
+                if (transferred_head_ == pending.get()) {
+                    transferred_head_ = nullptr;
+                }
+                pending->batch_hook.unlink();
                 removed.insert(pending->queue->extract(pending->queue_position));
                 pending->queue = nullptr;
             }

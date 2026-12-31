@@ -295,9 +295,10 @@ class DList : public std::enable_shared_from_this<DList> {
     };
     using WaitingQueue = std::set<std::shared_ptr<WaitingRequest>, WaitingRequestComparator>;
 
-    // Register the queue entry and timeout index together under list_mtx_.
+    // May release list_mtx_ to subscribe to inline promotion notifications.
     void
-    enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request);
+    enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
+                          OpContext* ctx, std::unique_lock<std::mutex>& lock);
 
     void
     promoteWaitingRequest(const std::shared_ptr<WaitingRequest>& request);
@@ -354,7 +355,7 @@ class DList : public std::enable_shared_from_this<DList> {
     bool
     handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
                           std::vector<WaitingQueue::node_type>& deferred_requests,
-                          std::optional<std::chrono::steady_clock::time_point>& blocked_deadline);
+                          std::optional<std::chrono::steady_clock::time_point>& blocked_deadline, bool promotions_only);
 
     // Fail one queued request and schedule retries for requests behind it.
     // Must be called with list_mtx_ held; completions must outlive the lock.
@@ -416,10 +417,14 @@ class DList : public std::enable_shared_from_this<DList> {
     std::condition_variable background_cv_;
     bool stop_background_worker_{false};
     bool waiting_requests_pending_{false};  // Protected by background_mtx_.
+    bool promotions_pending_{false};        // Protected by background_mtx_.
 
     // Waiting queue for timeout-based memory reservation
     WaitingQueue waiting_queue_;
     WaitingQueue urgent_queue_;
+    // Subset of urgent waiters awaiting their first retry after promotion.
+    // Each request belongs to just one set, so transferring nodes never allocates.
+    WaitingQueue promoted_queue_;
 
     WaitingQueue&
     queueFor(const WaitingRequest& request) {

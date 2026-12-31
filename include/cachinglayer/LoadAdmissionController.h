@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <folly/container/IntrusiveList.h>
+
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -24,7 +26,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <optional>
 
 #include "common/LoadSchedulingPriority.h"
 #include "folly/CancellationToken.h"
@@ -45,6 +46,10 @@ struct LoadAdmissionRequest {
 };
 
 class LoadAdmissionController;
+
+namespace internal {
+class LoadPromotion;
+}
 
 // Owns both resource reservations and returns them to the controller on
 // destruction. A moved-from or default-constructed lease owns no reservation.
@@ -175,6 +180,7 @@ class LoadAdmissionController {
     UpdateMetrics() const;
 
  private:
+    friend class internal::LoadPromotion;
     using Clock = std::chrono::steady_clock;
     struct PendingAdmission;
     using PendingQueue = std::multimap<uint64_t, std::shared_ptr<PendingAdmission>>;
@@ -189,7 +195,9 @@ class LoadAdmissionController {
         LoadAdmissionRequest request;
         folly::coro::Promise<LoadAdmissionLease> promise;
         std::unique_ptr<folly::CancellationCallback> cancellation_callback;
-        std::optional<folly::CancellationCallback> promotion_callback;
+        // The scheduling queue owns the waiter. Unlink under mu_ on every removal.
+        std::shared_ptr<internal::LoadPromotion> batch;
+        folly::IntrusiveListHook batch_hook;
         State state{State::Pending};
         bool is_blocking_waiter{false};
         // The terminal-state winner posts once, even if wait has not started.
@@ -237,9 +245,10 @@ class LoadAdmissionController {
     bool
     ResetRoundIfIdleLocked();
 
-    // Transfers the single node prepared outside mu_ into its priority queue.
+    // Recheck promotion, cancellation and capacity before queueing a prepared request.
     void
-    EnqueuePendingLocked(PendingQueue& prepared, LoadSchedulingPriority priority);
+    SubmitPending(PendingQueue& prepared, LoadSchedulingPriority priority,
+                  const std::shared_ptr<internal::LoadPromotion>& batch);
 
     // Accounts for resources after the caller has checked joint capacity.
     void
@@ -265,10 +274,10 @@ class LoadAdmissionController {
     ObserveQueueWait(const PendingAdmission& pending, Clock::time_point finished_at);
 
     void
-    RegisterPromotion(const std::shared_ptr<PendingAdmission>& pending, const folly::CancellationToken& promotion);
+    PromotePending(internal::LoadPromotion& batch);
 
     void
-    PromotePending(const std::shared_ptr<PendingAdmission>& pending);
+    ConsumeTurnLocked();
 
     // Cancels a pending waiter and then admits any newly unblocked work.
     void
@@ -292,6 +301,8 @@ class LoadAdmissionController {
     std::array<size_t, 3> weights_ = kDefaultWeights;
     LoadSchedulingPriority next_priority_{LoadSchedulingPriority::High};
     size_t remaining_{weights_.front()};
+    // Donate only the selected head's current turn, charged to its original class.
+    PendingAdmission* transferred_head_{nullptr};
 };
 
 }  // namespace milvus::cachinglayer

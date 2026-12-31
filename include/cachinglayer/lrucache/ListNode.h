@@ -212,7 +212,7 @@ class ListNode {
         explicit LoadingPromise(LoadingUnit& load) : promotion(load.Claim()) {
         }
         folly::SharedPromise<folly::Unit> result;
-        folly::CancellationSource promotion;
+        std::shared_ptr<LoadPromotion> promotion;
     };
     std::unique_ptr<LoadingPromise> load_promise_;
     bool evictable_{false};

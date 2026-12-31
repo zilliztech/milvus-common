@@ -638,7 +638,7 @@ deadline, urgency, promotion subscription and cancellation state
 
 The failed initial attempt has already rolled back Group state. On every retry, DList recomputes the Group transition using the latest policy, active demand, binding set, and booked amount.
 
-An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. DList keeps separate ordered sets for urgent and ordinary waiters. Within each set, earlier deadlines come first, followed by smaller estimated size and then request ID. A promotion transfers the existing entry under `list_mtx_` without changing the deadline or reserving any resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
+An [urgent cache pin](20261112-caching-layer.md#search-joining-an-existing-load) can promote a queued reservation. Both request-local and Group-aware reservations observe the batch, including reservations made without an explicit operation context. DList orders urgent and ordinary waiters separately. Within each priority, earlier deadlines come first, followed by smaller estimated size and then request ID. A promotion transfers the existing entry under `list_mtx_` without changing the deadline or reserving any resources. A waiter temporarily detached for retry picks up its new priority when the worker reinserts it.
 
 ### 9.1 Requirement Changes
 
@@ -658,9 +658,10 @@ Finite waiters retain the exact `steady_clock::now() + timeout` deadline. Indefi
 
 ### 9.2 Reprocessing Triggers
 
-Waiters are reprocessed after changes to retry order, available capacity or a policy-derived requirement. Triggers include
+A promotion alone only retries newly urgent entries. DList transfers their existing tree nodes to a separate ordered set. An earlier blocked urgent deadline still limits these retries. On failure, the worker restores the entry to the regular urgent set. A promotion during a detached retry takes effect on reinsertion. When a full scan is due, the worker considers both urgent sets together in deadline, size and request ID order before ordinary waiters.
 
-- promotion of a pending cache load,
+Full scans follow changes to available capacity or a policy-derived requirement. Triggers include
+
 - Group policy replacement;
 - Group unbind that lowers the cached maximum runtime-unit bound;
 - loading-resource Release;
@@ -738,13 +739,15 @@ Callers with a configured fallback priority or a separate cancellation token can
 
 Rebuild callers compiled against the former two-priority controller. The priority type is now `milvus::LoadSchedulingPriority` in `common/LoadSchedulingPriority.h`. Assign enum values to the optional runtime priority. The four-parameter `AcquireAsync` replaces the three-parameter symbol. Existing calls with an explicit priority still compile using the defaults.
 
-During a CacheSlot load, the controller checks the batch promotion signal for both explicit and context-based admission. A pending blocking or asynchronous request moves to the Urgent queue under the controller lock. It keeps its original sequence ID and wait start time, joining the tail of equal-sequence Urgent waiters. The controller rechecks admission after moving the entry and notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
+During a CacheSlot load, the controller checks the batch promotion signal for both explicit and context-based admission. The controller links each batch’s pending blocking and asynchronous admissions in enqueue order. It moves them to Urgent together under the controller lock, then rechecks admission. Requests retain their original sequence IDs and wait start times. Equal-sequence requests retain their relative order behind existing Urgent ties. The controller notifies callers outside the lock. Admission or cancellation that already removed the entry wins. Queue wait metrics use the final priority. Promotion never changes a granted lease.
 
 The shared controller admits requests in weighted rounds across Urgent, High and Low queues. The default weights are 32, 8 and 1. Empty queues forfeit their remaining quota. Within a queue, lower nonzero sequence IDs come first, followed by unsequenced requests. Equal sequence IDs retain FIFO order.
 
 When admission or cancellation empties the last queue, the next round starts with the full Urgent quota. Requests admitted while all queues are empty leave that quota intact.
 
 If the head of the selected queue cannot fit, the queue keeps its turn without spending quota. Other priorities wait even if their requests would fit. A request with an earlier sequence in the same queue can still use available capacity and consume the turn.
+
+If promotion moves the selected head, the Urgent queue inherits that one turn, subject to its usual sequence order. The next admission consumes one unit of the original class’s remaining quota. Cancellation of the transferred head before admission returns the unused turn to its original class. A weights reset starts a new round and clears any transfer.
 
 For example, with weights `1:1:1` and 5 bytes free, a High request for 8 bytes (sequence 20) blocks a Low request for 1 byte. If a High request for 1 byte (sequence 10) arrives, it takes the High turn. The controller can then admit the Low request while sequence 20 is still waiting.
 

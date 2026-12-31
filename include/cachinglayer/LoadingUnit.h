@@ -19,14 +19,46 @@
 #include <folly/CancellationToken.h>
 #include <folly/io/async/Request.h>
 
+#include <atomic>
 #include <memory>
 
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/OpContext.h"
 
 namespace milvus::cachinglayer::internal {
 
-// One signal per claimed batch. Folly provides race-safe one-shot subscription,
-// including late subscribers. This signal is never merged with load cancellation.
+// One admission FIFO per batch. DList subscribes separately so the two queue
+// locks are never nested and load cancellation stays independent.
+class LoadPromotion {
+ public:
+    explicit LoadPromotion(bool urgent)
+        : urgent_(urgent), signal_(urgent ? folly::CancellationSource::invalid() : folly::CancellationSource()) {
+    }
+
+    bool
+    urgent() const {
+        return urgent_.load(std::memory_order_relaxed);
+    }
+
+    void
+    Promote() {
+        LoadAdmissionController::GetInstance().PromotePending(*this);
+    }
+
+    folly::CancellationToken
+    token() const {
+        return signal_.getToken();
+    }
+
+ private:
+    friend class milvus::cachinglayer::LoadAdmissionController;
+    using Admission = LoadAdmissionController::PendingAdmission;
+    // Only the controller accesses this list, under its mutex.
+    folly::IntrusiveList<Admission, &Admission::batch_hook> waiters_;
+    std::atomic<bool> urgent_;
+    folly::CancellationSource signal_;
+};
+
 class LoadingUnit {
  public:
     explicit LoadingUnit(const OpContext* ctx)
@@ -39,13 +71,10 @@ class LoadingUnit {
     }
 
     // Only the first miss allocates state. Resident hits do not need a signal.
-    folly::CancellationSource
+    std::shared_ptr<LoadPromotion>
     Claim() {
-        if (!promotion_.canBeCancelled()) {
-            promotion_ = folly::CancellationSource();
-            if (urgent_) {
-                promotion_.requestCancellation();
-            }
+        if (!promotion_) {
+            promotion_ = std::make_shared<LoadPromotion>(urgent_);
         }
         return promotion_;
     }
@@ -53,22 +82,22 @@ class LoadingUnit {
     // A nested load gets its own signal even when it shares the parent's sequence.
     folly::ShallowCopyRequestContextScopeGuard
     Bind() const {
-        return {key_, std::make_unique<PromotionData>(promotion_.getToken())};
+        return {key_, std::make_unique<PromotionData>(promotion_)};
     }
 
-    static folly::CancellationToken
+    static std::shared_ptr<LoadPromotion>
     CurrentPromotion() {
         const auto* ctx = folly::RequestContext::try_get();
         const auto* data = ctx ? dynamic_cast<const PromotionData*>(ctx->getContextData(key_)) : nullptr;
-        return data ? data->value() : folly::CancellationToken{};
+        return data ? data->value() : nullptr;
     }
 
  private:
-    using PromotionData = folly::ImmutableRequestData<folly::CancellationToken>;
+    using PromotionData = folly::ImmutableRequestData<std::shared_ptr<LoadPromotion>>;
     static const folly::RequestToken key_;
 
     const bool urgent_;
-    folly::CancellationSource promotion_ = folly::CancellationSource::invalid();
+    std::shared_ptr<LoadPromotion> promotion_;
 };
 
 }  // namespace milvus::cachinglayer::internal

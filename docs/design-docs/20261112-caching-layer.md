@@ -118,12 +118,12 @@ Asynchronous API contracts also matter:
 
 When a pin with `LoadSchedulingPriority::Urgent` encounters a cell in `LOADING`, it keeps waiting on the existing promise and promotes the owner's resource waits. Each `RunLoad` has one [LoadingUnit](../../include/cachinglayer/LoadingUnit.h). The first miss creates a one-shot signal shared by the cells claimed together. Resident hits need no signal. A pin that joins multiple batches can promote each of them. An ordinary pin leaves scheduling unchanged.
 
-The node copies the signal under its lock and triggers it after unlocking. Folly's cancellation primitives implement the notification, independently of the owner's cancellation token. The signal stays set for this batch even if the Search leaves. Retries after failure and reloads after eviction get fresh signals.
+The node copies the batch handle under its lock only if promotion is still needed. After unlocking, it promotes pending admissions together and then signals DList subscribers outside the admission lock. The Folly cancellation source for this notification is independent of the owner’s cancellation token. The signal stays set for this batch even if the Search leaves. Retries after failure and reloads after eviction get fresh signals.
 
 `RunLoad` binds the signal to a shallow copy of the Folly `RequestContext` for the reservation and Translator call. A nested batch has its own binding. Separate loads sharing a sequence ID do not inherit each other's promotions. Translator work that crosses a thread boundary must preserve the Folly context to participate. Passing the sequence ID alone is insufficient.
 
 - DList retries urgent reservations first while preserving their original timeouts. See [waiting queue integration](20260723-loading-overhead-management-and-accounting.md#9-waiting-queue-integration).
-- Load admission moves pending requests to Urgent and uses Urgent for subsequent requests in the same batch. The normal weights and capacity constraints still apply.
+- Load admission moves pending requests to Urgent in enqueue order and uses Urgent for subsequent requests in the same batch. If the selected head moves, Urgent inherits one turn charged to the original class. [Weighted admission](20260723-loading-overhead-management-and-accounting.md#11-downstream-integration-patterns) and capacity constraints still apply.
 - The scope is the whole batch, including windows before and after the cell Search needs. Executor queues, running tasks, issued I/O and batch publication keep their existing behavior.
 
 Rebuild consumers against the updated headers and library together. DList's private queue storage changed. The Translator interface is unchanged.

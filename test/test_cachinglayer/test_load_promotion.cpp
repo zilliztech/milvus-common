@@ -131,6 +131,30 @@ class LoadPromotionTest : public testing::Test {
     std::shared_ptr<CacheSlot<Cell>> slot;
 };
 
+TEST_F(LoadPromotionTest, RequestLocalReservationsHonorPromotionBeforeAndAfterEnqueue) {
+    for (bool before : {true, false}) {
+        ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+        auto other = list->ReserveLoadingResourceWithTimeout({200, 0}, 5s).via(&executor);
+        internal::LoadingUnit load(&low);
+        auto promotion = load.Claim();
+        auto binding = load.Bind();
+        if (before) {
+            promotion->Promote();
+        }
+        auto owner = list->ReserveLoadingResourceWithTimeout({200, 0}, 10s).via(&executor);
+        if (!before) {
+            promotion->Promote();
+        }
+        list->ReleaseLoadingResource({200, 0});
+        EXPECT_TRUE(owner.wait(1s).isReady());
+        EXPECT_FALSE(other.isReady());
+        list->ReleaseLoadingResource({800, 0});
+        EXPECT_TRUE(std::move(owner).get());
+        EXPECT_TRUE(std::move(other).get());
+        list->ReleaseLoadingResource({400, 0});
+    }
+}
+
 TEST_F(LoadPromotionTest, SearchPromotesSharedReservationAheadOfEarlierDeadline) {
     ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
     auto other =
@@ -173,6 +197,45 @@ TEST_F(LoadPromotionTest, BlockedPromotionStillAllowsFittingEarlierDeadline) {
 }
 
 #ifdef ENABLE_SYNCPOINT
+TEST_F(LoadPromotionTest, PromotionOnlyRetriesNewlyUrgentReservations) {
+    ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
+    auto ordinary = list->ReserveLoadingResourceWithTimeout({100, 0}, -1ms);
+    auto urgent = list->ReserveLoadingResourceWithTimeout({100, 0}, -1ms, &search);
+    internal::LoadingUnit load(&low);
+    auto promotion = load.Claim();
+    auto binding = load.Bind();
+    auto owner = list->ReserveLoadingResourceWithTimeout({100, 0}, -1ms);
+
+    const auto worker = internal::DListTestFriend::background_thread_id(*list);
+    std::atomic<int> attempts{0};
+    std::promise<void> retried;
+    auto* sync = SyncPoint::GetInstance();
+    sync->Reset();
+    auto reset = folly::makeGuard([&] { sync->Reset(); });
+    sync->SetCallBack("DList::ReserveResourceInternal", [&](void*) {
+        if (std::this_thread::get_id() == worker) {
+            ++attempts;
+        }
+    });
+    bool done = false;
+    sync->SetCallBack("DList::WaitingBatchComplete", [&](void* more) {
+        if (std::this_thread::get_id() == worker && !done && attempts > 0 && !*static_cast<bool*>(more)) {
+            done = true;
+            retried.set_value();
+        }
+    });
+    sync->EnableProcessing();
+    promotion->Promote();
+    EXPECT_EQ(retried.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(attempts.load(), 1);
+    sync->Reset();
+    list->ReleaseLoadingResource(capacity);
+    EXPECT_TRUE(std::move(owner).get());
+    EXPECT_TRUE(std::move(urgent).get());
+    EXPECT_TRUE(std::move(ordinary).get());
+    list->ReleaseLoadingResource({300, 0});
+}
+
 TEST_F(LoadPromotionTest, SearchCanPromoteWhileWorkerHasDetachedReservation) {
     ASSERT_TRUE(list->ReserveLoadingResourceWithTimeout(capacity, 0ms).get());
     auto owner = slot->PinAllCells(&low).via(&executor);

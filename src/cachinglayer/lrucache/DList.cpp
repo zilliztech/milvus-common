@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "cachinglayer/Metrics.h"
@@ -142,8 +143,11 @@ DList::ReserveLoadingResourceWithTimeout(const LoadingResourceUsage& usage, cons
     // resources, so a concurrent release wakes the worker even if we have not queued the request yet.
     reservation_notifications_needed_ = true;
     // Before returning and unlocking, disable notifications if no requests are left waiting.
-    auto restore_notifications =
-        folly::makeGuard([&] { reservation_notifications_needed_ = !waiting_requests_map_.empty(); });
+    auto restore_notifications = folly::makeGuard([&] {
+        if (lock.owns_lock()) {
+            reservation_notifications_needed_ = !waiting_requests_map_.empty();
+        }
+    });
     TEST_SYNC_POINT("DList::Reserve:BeforeAttempt");
     // 2. Try to reserve now, evicting cached data if needed. The helper accounts for overhead
     // shared with other requests in the same Group. On failure, it undoes that overhead reservation.
@@ -180,86 +184,7 @@ DList::ReserveLoadingResourceWithTimeout(const LoadingResourceUsage& usage, cons
 
     auto waiting_request = std::make_shared<WaitingRequest>(attempt.required_size, usage, config, deadline,
                                                             std::move(promise), request_id);
-    const auto promotion = LoadingUnit::CurrentPromotion();
-    waiting_request->urgent =
-        promotion.isCancellationRequested() || (ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent);
-    WaitingRequest* request_ptr = waiting_request.get();
-    enqueueWaitingRequest(waiting_request);
-    // A pending callback must not keep DList alive; it exits if DList has been destroyed.
-    std::weak_ptr<DList> weak_self = shared_from_this();
-
-    // 4. For a positive timeout, ask the EventBase thread to fail the request after the delay.
-    // If the request has already succeeded or been cancelled, failWaitingRequest does nothing.
-    // Record failure under the lock, then deliver the result after unlocking: delivering a result
-    // can run caller code that needs this same lock.
-    if (timeout.count() > 0) {
-        LOG_DEBUG("[MCL] Request {} resident={} private={} shared={} added to waiting queue, timeout={}ms", request_id,
-                  usage.resident.ToString(), usage.private_overhead.ToString(), usage.shared_overhead.ToString(),
-                  timeout.count());
-
-        event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id, timeout]() {
-            auto self = weak_self.lock();
-            if (!self) {
-                return;
-            }
-            self->event_base_thread_->getEventBase()->runAfterDelay(
-                [weak_self, request_id]() {
-                    auto self = weak_self.lock();
-                    if (!self) {
-                        return;
-                    }
-                    std::vector<WaitingRequestCompletion> completions;
-                    auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                    {
-                        std::unique_lock<std::mutex> lock(self->list_mtx_);
-                        self->failWaitingRequest(request_id, "timed out", completions);
-                    }
-                },
-                static_cast<uint32_t>(timeout.count()));
-        });
-    }
-
-    // 5. Let the caller cancel while waiting. If the token is already cancelled, emplace()
-    // may run this callback immediately while we still hold list_mtx_. Send the work to EventBase
-    // so the callback does not try to take the same lock again and deadlock.
-    if (ctx && ctx->cancellation_token.canBeCancelled()) {
-        request_ptr->cancel_cb.emplace(ctx->cancellation_token, [weak_self, request_id]() {
-            auto self = weak_self.lock();
-            if (!self) {
-                return;
-            }
-            self->event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id]() {
-                auto self = weak_self.lock();
-                if (!self) {
-                    return;
-                }
-                std::vector<WaitingRequestCompletion> completions;
-                auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                {
-                    std::unique_lock<std::mutex> lock(self->list_mtx_);
-                    self->failWaitingRequest(request_id, "cancelled", completions);
-                }
-            });
-        });
-    }
-
-    // Registration can immediately invoke the callback. Keep the waiter alive
-    // across unlock even if admission or cancellation wins that race.
-    if (!waiting_request->urgent && promotion.canBeCancelled()) {
-        restore_notifications.dismiss();
-        lock.unlock();
-        waiting_request->promotion_cb.emplace(promotion, [weak_self, weak = std::weak_ptr(waiting_request)] {
-            auto self = weak_self.lock();
-            auto request = weak.lock();
-            if (self && request) {
-                self->promoteWaitingRequest(request);
-            }
-        });
-    }
-
-    // 6. Return a future now; this function does not wait for resources.
-    // The background worker retries the queued request. The caller receives success when resources
-    // are reserved, or failure if the request times out, is cancelled, or DList shuts down.
+    enqueueWaitingRequest(waiting_request, timeout, ctx, lock);
     return std::move(future);
 }
 
@@ -277,8 +202,11 @@ DList::ReserveLoadingResourceWithTimeout(const ResourceUsage& original_size, std
     // resources, so a concurrent release wakes the worker even if we have not queued the request yet.
     reservation_notifications_needed_ = true;
     // Before returning and unlocking, disable notifications if no requests are left waiting.
-    auto restore_notifications =
-        folly::makeGuard([&] { reservation_notifications_needed_ = !waiting_requests_map_.empty(); });
+    auto restore_notifications = folly::makeGuard([&] {
+        if (lock.owns_lock()) {
+            reservation_notifications_needed_ = !waiting_requests_map_.empty();
+        }
+    });
     TEST_SYNC_POINT("DList::Reserve:BeforeAttempt");
     // 2. Fail without waiting if the request exceeds capacity. Otherwise try to reserve now,
     // evicting cached data if needed. On success, return a future that already contains true.
@@ -308,71 +236,7 @@ DList::ReserveLoadingResourceWithTimeout(const ResourceUsage& original_size, std
     uint64_t request_id = next_request_id_.fetch_add(1);
 
     auto waiting_request = std::make_shared<WaitingRequest>(size, deadline, std::move(promise), request_id);
-    waiting_request->urgent = ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
-    WaitingRequest* request_ptr = waiting_request.get();
-    enqueueWaitingRequest(waiting_request);
-    // A pending callback must not keep DList alive; it exits if DList has been destroyed.
-    std::weak_ptr<DList> weak_self = shared_from_this();
-
-    // 4. For a positive timeout, ask the EventBase thread to fail the request after the delay.
-    // If the request has already succeeded or been cancelled, failWaitingRequest does nothing.
-    // Record failure under the lock, then deliver the result after unlocking: delivering a result
-    // can run caller code that needs this same lock.
-    if (timeout.count() > 0) {
-        LOG_DEBUG(
-            "[MCL] Request {} size {} added to waiting queue, scheduling timeout "
-            "in {}ms",
-            request_id, size.ToString(), timeout.count());
-
-        event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id, timeout]() {
-            auto self = weak_self.lock();
-            if (!self) {
-                return;  // DList already destroyed
-            }
-            self->event_base_thread_->getEventBase()->runAfterDelay(
-                [weak_self, request_id]() {
-                    auto self = weak_self.lock();
-                    if (!self) {
-                        return;  // DList already destroyed
-                    }
-                    std::vector<WaitingRequestCompletion> completions;
-                    auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                    {
-                        std::unique_lock<std::mutex> lock(self->list_mtx_);
-                        self->failWaitingRequest(request_id, "timed out", completions);
-                    }
-                },
-                static_cast<uint32_t>(timeout.count()));
-        });
-    }
-
-    // 5. Let the caller cancel while waiting. If the token is already cancelled, emplace()
-    // may run this callback immediately while we still hold list_mtx_. Send the work to EventBase
-    // so the callback does not try to take the same lock again and deadlock.
-    if (ctx && ctx->cancellation_token.canBeCancelled()) {
-        request_ptr->cancel_cb.emplace(ctx->cancellation_token, [weak_self, request_id]() {
-            auto self = weak_self.lock();
-            if (!self) {
-                return;  // DList already destroyed
-            }
-            self->event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id]() {
-                auto self = weak_self.lock();
-                if (!self) {
-                    return;  // DList already destroyed
-                }
-                std::vector<WaitingRequestCompletion> completions;
-                auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
-                {
-                    std::unique_lock<std::mutex> lock(self->list_mtx_);
-                    self->failWaitingRequest(request_id, "cancelled", completions);
-                }
-            });
-        });
-    }
-
-    // 6. Return a future now; this function does not wait for resources.
-    // The background worker retries the queued request. The caller receives success when resources
-    // are reserved, or failure if the request times out, is cancelled, or DList shuts down.
+    enqueueWaitingRequest(waiting_request, timeout, ctx, lock);
     return std::move(future);
 }
 
@@ -596,6 +460,7 @@ DList::backgroundLoop() {
     bool scanning = false;
     bool restoring = false;
     bool retry_requested = false;
+    bool promotions_only = false;
     // Keep requests that could not reserve resources out of the queue until this scan finishes,
     // so the next batch can try other requests with the same deadline instead of retrying these.
     std::vector<WaitingQueue::node_type> deferred_requests;
@@ -607,12 +472,14 @@ DList::backgroundLoop() {
             std::unique_lock lock(background_mtx_);
             if (!scanning && !restoring) {
                 background_cv_.wait_until(lock, next_eviction, [this, &retry_requested] {
-                    return stop_background_worker_ || waiting_requests_pending_ || retry_requested;
+                    return stop_background_worker_ || waiting_requests_pending_ || promotions_pending_ ||
+                           retry_requested;
                 });
                 // Several notifications need only one scan. Notifications received during a scan
                 // stay in waiting_requests_pending_ and cause another scan after the current one.
                 retry_requested |= waiting_requests_pending_;
                 waiting_requests_pending_ = false;
+                promotions_only = std::exchange(promotions_pending_, false);
             }
             if (stop_background_worker_) {
                 break;
@@ -646,9 +513,15 @@ DList::backgroundLoop() {
             }
             // 3. Start a requested scan once the previous scan and reinsertion are finished.
             // Clear the retry flag; reservation attempts set it again if still blocked.
-            if (!scanning && !restoring && retry_requested) {
-                retry_requested = false;
-                periodic_retry_needed_ = false;
+            if (!scanning && !restoring && (retry_requested || promotions_only)) {
+                if (retry_requested) {
+                    promotions_only = false;
+                    periodic_retry_needed_ = false;
+                    retry_requested = false;
+                } else if (!urgent_queue_.empty()) {
+                    // An earlier blocked urgent deadline still limits this partial scan.
+                    blocked_deadline = (*urgent_queue_.begin())->deadline;
+                }
                 scanning = true;
             }
             // 4. Process one batch under list_mtx_, then unlock before the next batch so other
@@ -662,7 +535,7 @@ DList::backgroundLoop() {
                 }
                 restoring = !deferred_requests.empty();
             } else if (scanning) {
-                scanning = handleWaitingRequests(completions, deferred_requests, blocked_deadline);
+                scanning = handleWaitingRequests(completions, deferred_requests, blocked_deadline, promotions_only);
                 if (!scanning) {
                     restoring = !deferred_requests.empty();
                 }
@@ -1147,12 +1020,85 @@ DList::notifyWaitingRequests() {
 }
 
 void
-DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request) {
+DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
+                             OpContext* ctx, std::unique_lock<std::mutex>& lock) {
+    const auto batch = LoadingUnit::CurrentPromotion();
+    request->urgent =
+        (batch && batch->urgent()) || (ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent);
+    const auto request_id = request->request_id;
     auto& queue = queueFor(*request);
     const auto entry = queue.insert(request).first;
     auto rollback = folly::makeGuard([&] { queue.erase(entry); });
-    waiting_requests_map_.emplace(request->request_id, request.get());
+    waiting_requests_map_.emplace(request_id, request.get());
     rollback.dismiss();
+    LOG_DEBUG("[MCL] Queued request {} size {} timeout {}ms", request_id, request->required_size.ToString(),
+              timeout.count());
+    // A pending callback must not keep DList alive; it exits if DList has been destroyed.
+    std::weak_ptr<DList> weak_self = shared_from_this();
+
+    // For a positive timeout, ask the EventBase thread to fail the request after the delay.
+    // If the request has already succeeded or been cancelled, failWaitingRequest does nothing.
+    // Record failure under the lock, then deliver the result after unlocking: delivering a result
+    // can run caller code that needs this same lock.
+    if (timeout.count() > 0) {
+        event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id, timeout]() {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            self->event_base_thread_->getEventBase()->runAfterDelay(
+                [weak_self, request_id]() {
+                    auto self = weak_self.lock();
+                    if (!self) {
+                        return;
+                    }
+                    std::vector<WaitingRequestCompletion> completions;
+                    auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
+                    {
+                        std::unique_lock<std::mutex> lock(self->list_mtx_);
+                        self->failWaitingRequest(request_id, "timed out", completions);
+                    }
+                },
+                static_cast<uint32_t>(timeout.count()));
+        });
+    }
+
+    // Let the caller cancel while waiting. If the token is already cancelled, emplace()
+    // may run this callback immediately while we still hold list_mtx_. Send the work to EventBase
+    // so the callback does not try to take the same lock again and deadlock.
+    if (ctx && ctx->cancellation_token.canBeCancelled()) {
+        request->cancel_cb.emplace(ctx->cancellation_token, [weak_self, request_id]() {
+            auto self = weak_self.lock();
+            if (!self) {
+                return;
+            }
+            self->event_base_thread_->getEventBase()->runInEventBaseThread([weak_self, request_id]() {
+                auto self = weak_self.lock();
+                if (!self) {
+                    return;
+                }
+                std::vector<WaitingRequestCompletion> completions;
+                auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
+                {
+                    std::unique_lock<std::mutex> lock(self->list_mtx_);
+                    self->failWaitingRequest(request_id, "cancelled", completions);
+                }
+            });
+        });
+    }
+
+    // Registration can immediately invoke the callback. Keep the waiter alive
+    // across unlock even if admission or cancellation wins that race.
+    if (!request->urgent && batch) {
+        lock.unlock();
+        request->promotion_cb.emplace(batch->token(), [weak_self, weak = std::weak_ptr(request)] {
+            auto self = weak_self.lock();
+            auto request = weak.lock();
+            if (self && request) {
+                self->promoteWaitingRequest(request);
+            }
+        });
+    }
 }
 
 void
@@ -1164,26 +1110,43 @@ DList::promoteWaitingRequest(const std::shared_ptr<WaitingRequest>& request) {
     // A deferred waiter is already detached. The worker reinserts it with its new rank.
     auto node = waiting_queue_.extract(request);
     request->urgent = true;
-    if (node) {
-        urgent_queue_.insert(std::move(node));
+    if (!node) {
+        return;
     }
-    notifyWaitingRequests();
+    promoted_queue_.insert(std::move(node));
+    {
+        std::lock_guard wake(background_mtx_);
+        promotions_pending_ = true;
+    }
+    background_cv_.notify_one();
 }
 
 bool
 DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
                              std::vector<WaitingQueue::node_type>& deferred_requests,
-                             std::optional<std::chrono::steady_clock::time_point>& blocked_deadline) {
+                             std::optional<std::chrono::steady_clock::time_point>& blocked_deadline,
+                             bool promotions_only) {
     constexpr size_t kBatchSize = 64;
-    completions.reserve(std::min(kBatchSize, waiting_queue_.size() + urgent_queue_.size()));
+    const auto candidates =
+        promoted_queue_.size() + (promotions_only ? 0 : waiting_queue_.size() + urgent_queue_.size());
+    completions.reserve(std::min(kBatchSize, candidates));
     size_t processed = 0;
     // Try urgent loads first. If one cannot fit, still try ordinary waiters
     // whose deadlines are no later than the blocked request's.
     const auto eligible = [&](const WaitingQueue& queue) {
         return !queue.empty() && (!blocked_deadline || (*queue.begin())->deadline <= *blocked_deadline);
     };
+    // On capacity changes, merge the two urgent sets by the same deadline/size/id order.
+    const auto next_queue = [&]() -> WaitingQueue& {
+        if (promotions_only ||
+            (eligible(promoted_queue_) &&
+             (urgent_queue_.empty() || WaitingRequestComparator{}(*promoted_queue_.begin(), *urgent_queue_.begin())))) {
+            return promoted_queue_;
+        }
+        return eligible(urgent_queue_) ? urgent_queue_ : waiting_queue_;
+    };
     while (true) {
-        auto& queue = eligible(urgent_queue_) ? urgent_queue_ : waiting_queue_;
+        auto& queue = next_queue();
         if (!eligible(queue)) {
             break;
         }
@@ -1337,6 +1300,7 @@ DList::clearWaitingQueue() {
     auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
     {
         std::unique_lock<std::mutex> lock(list_mtx_);
+        urgent_queue_.merge(promoted_queue_);
         while (!urgent_queue_.empty() || !waiting_queue_.empty()) {
             auto& queue = urgent_queue_.empty() ? waiting_queue_ : urgent_queue_;
             auto& completion = completions.emplace_back();

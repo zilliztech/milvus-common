@@ -121,10 +121,10 @@ ListNode::pin() {
 std::pair<bool, std::variant<ListNode::NodePin, folly::SemiFuture<ListNode::NodePin>>>
 ListNode::pin(LoadingUnit& load) {
     // Promotion may resume a waiter inline. Never signal under the node lock.
-    auto promotion = folly::CancellationSource::invalid();
+    std::shared_ptr<LoadPromotion> promotion;
     auto promote = folly::makeGuard([&] {
-        if (promotion.canBeCancelled()) {
-            promotion.requestCancellation();
+        if (promotion) {
+            promotion->Promote();
         }
     });
     // must be called with lock acquired, and state must not be NOT_LOADED.
@@ -141,7 +141,7 @@ ListNode::pin(LoadingUnit& load) {
             case State::LOADING: {
                 // Pin now to avoid taking the lock again in deferValue.
                 pin_count_.fetch_add(1);
-                if (load.urgent()) {
+                if (load.urgent() && !load_promise_->promotion->urgent()) {
                     promotion = load_promise_->promotion;
                 }
                 auto p = NodePin(this);
