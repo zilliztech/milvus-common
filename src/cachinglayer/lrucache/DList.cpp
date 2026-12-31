@@ -471,6 +471,7 @@ DList::backgroundLoop() {
     // Keep requests that could not reserve resources out of the queue until this scan finishes,
     // so the next batch can try other requests with the same deadline instead of retrying these.
     std::vector<WaitingQueue::node_type> deferred_requests;
+    std::vector<WaitingRequestCompletion> completions;
     std::optional<std::chrono::steady_clock::time_point> blocked_deadline;
     while (true) {
         // 1. When no batch is in progress, wait for a notification or the next periodic check.
@@ -490,7 +491,6 @@ DList::backgroundLoop() {
             }
         }
 
-        std::vector<WaitingRequestCompletion> completions;
         size_t restored = 0;
         {
             std::unique_lock lock(list_mtx_);
@@ -573,7 +573,7 @@ DList::backgroundLoop() {
         // that here on the worker itself would make it wait for its own exit.
         if (!completions.empty()) {
             event_base_thread_->getEventBase()->runInEventBaseThread(
-                [completions = std::move(completions)]() mutable { completeWaitingRequests(completions); });
+                [completions = std::exchange(completions, {})]() mutable { completeWaitingRequests(completions); });
         }
         bool more_batches = scanning || restoring;
         TEST_SYNC_POINT_CALLBACK("DList::WaitingBatchComplete", &more_batches);
@@ -1039,12 +1039,12 @@ DList::notifyWaitingRequests(RetryReason reason) {
 void
 DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std::chrono::milliseconds timeout,
                              OpContext* ctx) {
-    const auto batch = LoadingUnit::CurrentPromotion();
+    const bool urgent = ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent;
+    const auto batch = urgent ? nullptr : LoadingUnit::CurrentPromotion();
     // The admission controller can already see Urgent while this DList's
     // callback is pending. Join the existing group until it moves together.
     auto group_it = batch ? waiting_batches_.find(batch.get()) : waiting_batches_.end();
-    request->urgent = (batch && batch->urgent() && group_it == waiting_batches_.end()) ||
-                      (ctx && ctx->runtime_load_priority == LoadSchedulingPriority::Urgent);
+    request->urgent = urgent || (batch && batch->urgent() && group_it == waiting_batches_.end());
     const auto request_id = request->request_id;
     auto& queue = queueFor(*request);
     const auto entry = queue.insert(request).first;
@@ -1337,22 +1337,23 @@ DList::failWaitingRequest(uint64_t request_id, const char* reason) {
 
 void
 DList::clearWaitingQueue() {
-    std::vector<WaitingRequestCompletion> completions;
-    auto complete = folly::makeGuard([&] { completeWaitingRequests(completions); });
+    decltype(waiting_requests_map_) pending;
     {
-        std::unique_lock<std::mutex> lock(list_mtx_);
-        completions.reserve(waiting_requests_map_.size());
-        for (auto& [id, request] : waiting_requests_map_) {
-            auto& completion = completions.emplace_back();
+        std::lock_guard lock(list_mtx_);
+        pending.swap(waiting_requests_map_);
+        for (auto& [id, request] : pending) {
             unlinkWaitingRequest(*request);
-            completion.SetResult(*request, false);
-            completion.retired = std::move(request);
         }
-        waiting_requests_map_.clear();
         waiting_queue_.clear();
         urgent_queue_.clear();
         promoted_queue_.clear();
         reservation_notifications_needed_ = false;
+    }
+    for (auto& [id, request] : pending) {
+        WaitingRequestCompletion completion;
+        completion.SetResult(*request, false);
+        completion.retired = std::move(request);
+        completeWaitingRequests({&completion, 1});
     }
 }
 

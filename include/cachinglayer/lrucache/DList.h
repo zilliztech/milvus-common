@@ -383,7 +383,7 @@ class DList : public std::enable_shared_from_this<DList> {
     void
     failWaitingRequest(uint64_t request_id, const char* reason);
 
-    // Publish claimed results outside list_mtx_, including when a scope guard unwinds.
+    // Publish claimed results outside list_mtx_ because continuations can run inline.
     static void
     completeWaitingRequests(std::span<WaitingRequestCompletion> completions);
 
