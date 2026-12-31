@@ -446,7 +446,7 @@ TEST(DListNotificationTest, QueueClearCompletesAfterListDestruction) {
     EXPECT_EQ(completed, 2);
 }
 
-TEST(DListInlineCompletionTest, CancellationNotifiesBeforeRequestLeavesQueue) {
+TEST(DListInlineCompletionTest, CancellationNotifiesWithoutWaitingForBlockedHead) {
     auto dlist = std::make_shared<DList>(true, ResourceUsage{100, 0}, ResourceUsage{80, 0}, ResourceUsage{90, 0},
                                          EvictionConfig{});
     ASSERT_TRUE(std::move(dlist->ReserveLoadingResourceWithTimeout({100, 0}, std::chrono::milliseconds(0))).get());
@@ -462,7 +462,7 @@ TEST(DListInlineCompletionTest, CancellationNotifiesBeforeRequestLeavesQueue) {
                     });
     ASSERT_FALSE(head.isReady());
     ASSERT_FALSE(tail.isReady());
-    // The blocked head has an earlier deadline, so handling cancellation cannot pop the tail.
+    // The blocked head must not delay cancellation of the tail.
     cancellation.requestCancellation();
     EXPECT_FALSE(std::move(tail).get(std::chrono::seconds(2)));
     EXPECT_FALSE(head.isReady());

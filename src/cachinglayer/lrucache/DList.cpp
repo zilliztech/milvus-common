@@ -58,6 +58,9 @@ RequestLocalLoading(const LoadingResourceUsage& usage, const LoadingOverheadConf
 void
 DList::completeWaitingRequests(std::vector<WaitingRequestCompletion>& completions) {
     for (auto& completion : completions) {
+        // Drop subscriptions before an inline continuation can retry or promote.
+        completion.retired->batch.reset();
+        completion.retired.reset();
         if (completion.resource_promise.valid()) {
             completion.resource_promise.setValue(completion.result);
         } else if (completion.bool_promise.valid()) {
@@ -487,6 +490,7 @@ DList::backgroundLoop() {
         }
 
         std::vector<WaitingRequestCompletion> completions;
+        std::vector<WaitingQueue::node_type> cancelled;
         {
             std::unique_lock lock(list_mtx_);
             // 2. Memory pressure, release refusals and node lock contention can clear without a notification.
@@ -529,9 +533,6 @@ DList::backgroundLoop() {
                     promotions_only = false;
                     periodic_retry_needed_ = false;
                     retry_requested = false;
-                } else if (!urgent_queue_.empty()) {
-                    // An earlier blocked urgent deadline still limits this partial scan.
-                    blocked_deadline = (*urgent_queue_.begin())->deadline;
                 }
                 scanning = true;
             }
@@ -541,7 +542,12 @@ DList::backgroundLoop() {
                 // Put unsuccessful requests back only after the scan has finished.
                 for (size_t i = 0; i < 64 && !deferred_requests.empty(); ++i) {
                     auto& node = deferred_requests.back();
-                    queueFor(*node.value()).insert(std::move(node));
+                    if (waiting_requests_map_.contains(node.value()->request_id)) {
+                        queueFor(*node.value()).insert(std::move(node));
+                    } else {
+                        // Destroy a cancelled detached waiter after unlocking.
+                        cancelled.push_back(std::move(node));
+                    }
                     deferred_requests.pop_back();
                 }
                 restoring = !deferred_requests.empty();
@@ -571,7 +577,9 @@ DList::backgroundLoop() {
     // this worker to exit, then clears the queue and reports failure to all remaining callers.
     std::lock_guard lock(list_mtx_);
     for (auto& request : deferred_requests) {
-        queueFor(*request.value()).insert(std::move(request));
+        if (waiting_requests_map_.contains(request.value()->request_id)) {
+            queueFor(*request.value()).insert(std::move(request));
+        }
     }
 }
 
@@ -1118,8 +1126,9 @@ DList::enqueueWaitingRequest(const std::shared_ptr<WaitingRequest>& request, std
     // Late registration can run the callback inline, including when a
     // Search joined while the first request was being queued.
     if (subscribe) {
+        auto group = request->batch;
         lock.unlock();
-        request->batch->callback.emplace(batch->token(), [weak_self, weak = std::weak_ptr(request->batch)] {
+        group->callback.emplace(batch->token(), [weak_self, weak = std::weak_ptr(group)] {
             auto self = weak_self.lock();
             auto group = weak.lock();
             if (self && group) {
@@ -1178,6 +1187,11 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         promoted_queue_.size() + (promotions_only ? 0 : waiting_queue_.size() + urgent_queue_.size());
     completions.reserve(std::min(kBatchSize, candidates));
     size_t processed = 0;
+    // A new urgent waiter can tighten the bound between batches without a resource change.
+    if (promotions_only && !urgent_queue_.empty()) {
+        const auto deadline = (*urgent_queue_.begin())->deadline;
+        blocked_deadline = std::min(deadline, blocked_deadline.value_or(deadline));
+    }
     // Try urgent loads first. If one cannot fit, still try ordinary waiters
     // whose deadlines are no later than the blocked request's.
     const auto eligible = [&](const WaitingQueue& queue) {
@@ -1203,39 +1217,19 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
         // Allocate completion storage before claiming a request or reserving its resources.
         auto& completion = completions.emplace_back();
         const auto& request_ptr_ref = *queue.begin();
-        auto retire = [&]() -> const std::shared_ptr<WaitingRequest>& {
+        // Cancellation removes queued entries under this same lock. Only
+        // live requests can be selected and claimed here.
+        auto retire = [&](bool success, ResourceUsage actual = {}) {
             completion.retired = std::move(queue.extract(queue.begin()).value());
-            unlinkWaitingRequest(*completion.retired);
-            return completion.retired;
+            auto& request = *completion.retired;
+            waiting_requests_map_.erase(request.request_id);
+            unlinkWaitingRequest(request);
+            completion.SetResult(request, success, actual);
         };
 
-        // Check if request was already handled by timeout/cancel (not in map anymore)
-        if (waiting_requests_map_.find(request_ptr_ref->request_id) == waiting_requests_map_.end()) {
-            LOG_DEBUG("[MCL] Request {} has already been handled, destroying and continuing.",
-                      request_ptr_ref->request_id);
-            retire();
-            continue;
-        }
-
-        // Check if request has expired
         if (std::chrono::steady_clock::now() > request_ptr_ref->deadline) {
-            // This request is expired. We will handle its cleanup here to avoid
-            // a race with the timeout handler. We "claim" the request by
-            // erasing it from the map.
-            auto& request = retire();
-
-            if (waiting_requests_map_.erase(request->request_id) > 0) {
-                // If we successfully erased it, it means the timeout/cancel handler hasn't
-                // run yet. We are now responsible for fulfilling the promise.
-                completion.SetResult(*request, false);
-                LOG_DEBUG(
-                    "[MCL] Request {} expired, cleaned up by "
-                    "handleWaitingRequests.",
-                    request->request_id);
-            }
-            // If erase returned 0, the timeout/cancel handler ran first and claimed the
-            // request. We don't need to do anything with the promise.
-
+            LOG_DEBUG("[MCL] Request {} expired during retry.", request_ptr_ref->request_id);
+            retire(false);
             continue;
         }
 
@@ -1260,12 +1254,9 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
                 if (error.get_error_code() != milvus::ErrorCode::InvalidParameter) {
                     throw;
                 }
-                auto& request = retire();
-                if (waiting_requests_map_.erase(request->request_id) > 0) {
-                    completion.SetResult(*request, false);
-                    LOG_WARN("[MCL] Request {} failed while retrying loading-overhead reservation: {}",
-                             request->request_id, error.what());
-                }
+                LOG_WARN("[MCL] Request {} failed while retrying loading-overhead reservation: {}",
+                         request_ptr_ref->request_id, error.what());
+                retire(false);
                 continue;
             }
         } else {
@@ -1275,28 +1266,8 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
             }
         }
         if (fulfilled) {
-            auto& request = retire();
-
-            if (waiting_requests_map_.erase(request->request_id) > 0) {
-                completion.SetResult(*request, true, actual);
-                LOG_DEBUG("[MCL] Reserved resources for request {}", request->request_id);
-            } else {
-                // Request was already handled by timeout/cancel, rollback.
-                LOG_WARN("[MCL] Request {} was already handled by timeout/cancel, rolling back.", request->request_id);
-                if (request->use_resource_promise) {
-                    const auto* config = request->loadingOverheadConfig();
-                    auto delta = LoadingOverheadDelta{.unscaled_delta = request->usage.shared_overhead};
-                    if (config != nullptr) {
-                        delta = releaseLoadingOverhead(*config, request->usage.shared_overhead);
-                    }
-                    const auto scaled =
-                        RequestLocalLoading(request->usage, config) * eviction_config_.loading_resource_factor +
-                        delta.scaled_group_delta;
-                    total_loading_size_ -= scaled;
-                } else {
-                    total_loading_size_ -= actual;
-                }
-            }
+            LOG_DEBUG("[MCL] Reserved resources for request {}", request_ptr_ref->request_id);
+            retire(true, actual);
         } else {
             const auto required_size =
                 request_ptr_ref->use_resource_promise ? attempted_requirement : request_ptr_ref->required_size;
@@ -1306,14 +1277,12 @@ DList::handleWaitingRequests(std::vector<WaitingRequestCompletion>& completions,
                           eviction_config_.loading_resource_factor
                     : required_size;
             if (!max_resource_limit_.load().CanHold(minimum_required_size)) {
-                auto& request = retire();
-                if (waiting_requests_map_.erase(request->request_id) > 0) {
-                    completion.SetResult(*request, false);
-                    LOG_WARN(
-                        "[MCL] Request {} is permanently impossible (minimum_required_size={} capacity={}), "
-                        "failing immediately.",
-                        request->request_id, minimum_required_size.ToString(), max_resource_limit_.load().ToString());
-                }
+                LOG_WARN(
+                    "[MCL] Request {} is permanently impossible (minimum_required_size={} capacity={}), "
+                    "failing immediately.",
+                    request_ptr_ref->request_id, minimum_required_size.ToString(),
+                    max_resource_limit_.load().ToString());
+                retire(false);
                 continue;
             }
             auto& node = deferred_requests.emplace_back();
@@ -1337,9 +1306,15 @@ DList::failWaitingRequest(uint64_t request_id, const char* reason, std::vector<W
     }
     auto& completion = completions.emplace_back();
     LOG_WARN("[MCL] Waiting request {} {}.", request_id, reason);
-    completion.SetResult(*it->second, false);
-    unlinkWaitingRequest(*it->second);
+    auto& request = completion.retired;
+    request = std::move(it->second);
     waiting_requests_map_.erase(it);
+    unlinkWaitingRequest(*request);
+    // A detached node is owned by the worker until the restoration pass.
+    if (queueFor(*request).erase(request) == 0 && request->urgent) {
+        promoted_queue_.erase(request);
+    }
+    completion.SetResult(*request, false);
     notifyWaitingRequests();
 }
 
@@ -1356,9 +1331,8 @@ DList::clearWaitingQueue() {
                 completion.retired = std::move(queue->extract(queue->begin()).value());
                 auto& request = *completion.retired;
                 unlinkWaitingRequest(request);
-                if (waiting_requests_map_.erase(request.request_id) > 0) {
-                    completion.SetResult(request, false);
-                }
+                waiting_requests_map_.erase(request.request_id);
+                completion.SetResult(request, false);
             }
         }
         reservation_notifications_needed_ = false;
